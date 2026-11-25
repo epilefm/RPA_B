@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Empacotamento (PyInstaller)
+build/
+dist/
+*.spec
+
+# Editores / sistema
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+desktop.ini
+
+# Dados locais do app (normalmente ficam em %APPDATA%\RPAHub — nunca versionar)
+data.json
+*.db
+web_sessions/
+logs/
+*.log

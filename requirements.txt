@@ -1,0 +1,8 @@
+PySide6>=6.6
+pandas>=2.1
+openpyxl>=3.1
+pywin32>=306
+PyMySQL>=1.1
+keyring>=24
+playwright>=1.45
+xlrd>=2.0
