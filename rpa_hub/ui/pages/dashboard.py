@@ -255,8 +255,17 @@ class DashboardPage(QWidget):
         elif act == "history":
             self.ctx.window.go("history", robot_id=rid)
         elif act == "duplicate":
-            self.ctx.store.upsert_robot(robot.clone())
+            c = robot.clone()
+            # cada robô na sua tabela: a cópia nunca grava por cima dos dados do original
+            if c.output.mysql_table:
+                c.output.mysql_table = self.ctx.store.unique_table(c.output.mysql_table, c.id)
+            if c.output.excel_overwrite and "{robo}" not in c.output.excel_filename:
+                c.output.excel_filename += "_copia"
+            self.ctx.store.upsert_robot(c)
             self.reload()
+            self.ctx.toast(f"Cópia criada: '{c.name}'"
+                           + (f" — grava na tabela {c.output.mysql_table}" if c.output.mysql_enabled else ""),
+                           "success")
         elif act == "toggle":
             robot.enabled = not robot.enabled
             self.ctx.store.upsert_robot(robot)

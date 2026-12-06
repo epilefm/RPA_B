@@ -33,7 +33,9 @@ python main.py            (ou dê dois cliques em "Abrir RPA Hub.bat")
    - **Do zero**: monte os passos manualmente.
 3. Use **Testar**: o robô roda com a janela do SAP visível e mostra os dados, sem gravar
    nada.
-4. Em **Destino**, escolha Excel (pasta e nome) e/ou MySQL (tabela e modo).
+4. Em **Destino**, use **Escolher colunas** para salvar só as colunas que interessam, com o nome e
+   o tipo que você quiser (veja abaixo). Depois escolha Excel (pasta e nome) e/ou MySQL (tabela e
+   modo).
 5. Em **Agendamento** (cada robô tem o seu), escolha um modo:
    - **Repetir a cada X minutos ou horas**, dentro de uma janela de horário (ex.: a cada 20 min,
      das 06:00 às 22:00).
@@ -146,10 +148,45 @@ python tools/mock_gmes.py        →  http://localhost:8765   (demo / demo123)
 - **Proteção contra bloqueio:** se o SAP recusar uma senha, o RPA Hub não tenta de novo com
   ela até você atualizá-la. Assim seu usuário não é bloqueado por tentativas repetidas.
 
+## Escolher colunas (estilo Power Query)
+
+SAP e GMES costumam exportar dezenas de colunas, e muitas não interessam. Em **Destino → Escolher
+colunas** (depois de um *Testar*) aparece a lista de colunas que o sistema devolveu, com a prévia da
+tabela final ao lado:
+
+| Na lista | Efeito |
+|---|---|
+| Marcar / desmarcar | Só as colunas marcadas vão para o banco (e para o Excel, se "Aplicar também no Excel" estiver marcado) |
+| **Nome no destino** (duplo clique) | Vira o nome da coluna na tabela do banco e o cabeçalho no Excel. A coluna "No banco" mostra o nome final (`snake_case`) |
+| **Tipo** | *Automático* (o robô detecta) ou forçado: texto, número inteiro, decimal, data, data e hora. Valor que não converte fica vazio, sem derrubar o robô |
+| ↑ ↓ (Ctrl+↑ / Ctrl+↓) | A ordem da lista é a ordem das colunas |
+| Buscar, Marcar todas, Desmarcar vazias | Para telas com muitas colunas. Os botões agem só nas colunas que aparecem na busca |
+
+- **Coluna nova no sistema** (alguém mudou o layout ou a variante): por padrão ela é **ignorada** e a
+  tabela continua igual. O log avisa quais foram ignoradas. Dá para trocar para *incluir
+  automaticamente*.
+- **Coluna escolhida que sumiu**: ela fica vazia e o log avisa.
+- O robô acha a coluna mesmo que o cabeçalho mude só em maiúsculas, acentos ou espaços.
+- Nomes que viram a mesma coluna no banco (`Qtd.` e `qtd`) e nomes reservados (`coletado_em`,
+  `criado_em`, `atualizado_em`) são barrados ao aplicar.
+- No modo *Atualizar por chave*, as colunas-chave precisam estar entre as escolhidas.
+- **Usar todas** volta ao padrão: todas as colunas, com o nome original.
+- Mudou as colunas de uma tabela que já existe? As colunas novas são adicionadas. As antigas continuam
+  no banco, vazias nas linhas novas. Apague-as no banco se não precisar mais.
+
+## Cada robô, sua tabela
+
+- Ao ligar o MySQL, o nome da tabela é sugerido a partir do nome do robô (`sap_estoque_mb52`,
+  `mes_producao`…). Se já existir, recebe `_2`, `_3`.
+- Se você digitar uma tabela que outro robô já usa, o campo avisa na hora. Ao salvar, o RPA Hub explica
+  o risco: no modo *Substituir*, um robô apagaria os dados do outro.
+- **Duplicar** um robô cria a cópia já com outra tabela (`_2`) e outro Excel fixo (`_copia`).
+
 ## MySQL
 
 - A tabela é **criada automaticamente**, com tipos corretos (número, data, texto) e colunas
-  em `snake_case` sem acento. Colunas novas que aparecerem no SAP são adicionadas sozinhas.
+  em `snake_case` sem acento. Sem escolha de colunas, as colunas novas que aparecerem no SAP são
+  adicionadas sozinhas.
 - Modos:
   - **Substituir**: apaga e regrava na mesma transação, então ninguém vê a tabela vazia.
   - **Acumular**: guarda histórico. Filtre pela coluna `coletado_em`.
@@ -182,7 +219,7 @@ rpa_hub/
   models.py store.py        robôs, perfis, configurações (data.json em %APPDATA%\RPAHub)
   vault.py                  senhas no Gerenciador de Credenciais do Windows
   history.py                histórico (SQLite)
-  treatment.py variables.py tratamento de dados, variáveis {hoje} {inicio_mes}…
+  treatment.py variables.py tratamento de dados, escolha de colunas, variáveis {hoje} {inicio_mes}…
   sap/gui.py                login, troca de senha, pool de sessões, limite de 6 sessões
   sap/executor.py           executa os passos
   sap/extract.py            grade ALV (exporta ou lê direto), lista %pc, table control

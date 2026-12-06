@@ -13,7 +13,7 @@ import unicodedata
 
 import pandas as pd
 
-from .models import ExtractConfig
+from .models import ColumnRule, ExtractConfig
 
 _NUM_COMMA = re.compile(r"^-?\d{1,3}(\.\d{3})*(,\d+)?-?$|^-?\d+(,\d+)?-?$")
 _NUM_DOT = re.compile(r"^-?\d{1,3}(,\d{3})*(\.\d+)?-?$|^-?\d+(\.\d+)?-?$")
@@ -148,3 +148,160 @@ def clean(df: pd.DataFrame, cfg: ExtractConfig, decimal_sep: str = ",") -> pd.Da
         if cfg.convert_numbers:
             df[col] = _convert_numeric(s, decimal_sep)
     return df
+
+
+# --------------------------------------------------------------------------- escolha de colunas
+
+RESERVED_COLUMNS = {"coletado_em", "criado_em", "atualizado_em"}   # colunas de controle do robô
+
+_DATETIME_FORMATS = ["%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M",
+                     "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M",
+                     "%d.%m.%Y", "%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"]
+
+
+def _parse_number(v, decimal_sep: str):
+    if _blank(v) or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip()
+    try:
+        return _to_number(s, decimal_sep)
+    except ValueError:
+        try:
+            return float(s.replace(" ", "").replace(",", "."))
+        except ValueError:
+            return None
+
+
+def _parse_datetime(v):
+    from datetime import date, datetime
+    if _blank(v):
+        return None
+    if isinstance(v, datetime):
+        return v
+    if isinstance(v, date):
+        return datetime(v.year, v.month, v.day)
+    s = str(v).strip()
+    if s in ("00.00.0000", "00/00/0000"):
+        return None
+    for fmt in _DATETIME_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    try:
+        ts = pd.to_datetime(s, dayfirst=True, errors="coerce")
+    except (ValueError, TypeError):
+        return None
+    return None if pd.isna(ts) else ts.to_pydatetime()
+
+
+def _as_text(v):
+    from datetime import date, datetime
+    if _blank(v):
+        return None
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    if isinstance(v, datetime):   # inclui pd.Timestamp
+        return v.strftime("%d/%m/%Y %H:%M:%S") if (v.hour or v.minute or v.second) else v.strftime("%d/%m/%Y")
+    if isinstance(v, date):
+        return v.strftime("%d/%m/%Y")
+    return str(v)
+
+
+def convert_type(s: pd.Series, typ: str, decimal_sep: str = ",") -> pd.Series:
+    """Força o tipo escolhido pelo usuário; o que não converter fica vazio (nunca derruba o robô)."""
+    if typ in ("", "auto"):
+        return s
+    vals = s.tolist()
+    if typ == "text":
+        return pd.Series([_as_text(v) for v in vals], index=s.index, dtype=object)
+    if typ in ("int", "number"):
+        nums = pd.Series(pd.to_numeric(pd.Series([_parse_number(v, decimal_sep) for v in vals],
+                                                 index=s.index, dtype=object), errors="coerce"),
+                         index=s.index)
+        if typ == "int":
+            nums = nums.round()
+            ok = nums.dropna()
+            if len(ok) and ok.abs().max() >= 2**53:
+                return nums
+            return nums.astype("Int64")
+        return nums.astype("float64")
+    if typ == "date":
+        parsed = [_parse_datetime(v) for v in vals]
+        return pd.Series([d.date() if d is not None else None for d in parsed], index=s.index, dtype=object)
+    if typ == "datetime":
+        parsed = [_parse_datetime(v) for v in vals]
+        return pd.Series(pd.to_datetime(pd.Series(parsed, index=s.index, dtype=object), errors="coerce"),
+                         index=s.index)
+    return s
+
+
+def _match_source(rule_source: str, cols: list[str], by_norm: dict[str, str]) -> str | None:
+    """Acha a coluna mesmo se o sistema mudou maiúsculas, acento ou espaços no cabeçalho."""
+    if rule_source in cols:
+        return rule_source
+    return by_norm.get(db_column_name(rule_source))
+
+
+def apply_columns(df: pd.DataFrame, rules: list[ColumnRule], new_policy: str = "ignore",
+                  decimal_sep: str = ",", seen: list[str] | None = None
+                  ) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
+    """Monta o resultado final com as colunas escolhidas, na ordem, com o nome e o tipo definidos.
+
+    `seen` = todas as colunas que vieram do sistema (inclusive as vazias que o tratamento removeu).
+    Retorna (df, avisos) — avisos são (nível, mensagem) para o log do robô."""
+    notes: list[tuple[str, str]] = []
+    if df is None or not rules:
+        return (df if df is not None else pd.DataFrame()), notes
+    cols = [str(c) for c in df.columns]
+    by_norm: dict[str, str] = {}
+    for c in cols:
+        by_norm.setdefault(db_column_name(c), c)
+    seen_norm = {db_column_name(c) for c in (seen or [])} | set(by_norm)
+
+    used: set[str] = set()
+    parts: list[tuple[str, pd.Series]] = []
+    missing: list[str] = []
+    for rule in rules:
+        src = _match_source(rule.source, cols, by_norm)
+        if src:
+            used.add(src)
+        if not rule.keep:
+            continue
+        if src is not None:
+            s = df[src]
+        else:
+            s = pd.Series([None] * len(df), index=df.index, dtype=object)
+            if db_column_name(rule.source) not in seen_norm:
+                missing.append(rule.source)
+        parts.append((rule.final_name, convert_type(s, rule.type, decimal_sep)))
+
+    new = [c for c in cols if c not in used]
+    if new:
+        shown = ", ".join(new[:8]) + (f" e mais {len(new) - 8}" if len(new) > 8 else "")
+        if new_policy == "include":
+            parts += [(c, df[c]) for c in new]
+            notes.append(("info", f"Coluna(s) nova(s) incluída(s) no final: {shown}"))
+        else:
+            notes.append(("info", f"{len(new)} coluna(s) que não estão na sua escolha foram ignoradas: {shown}. "
+                                  "Para salvar alguma, abra Destino → Escolher colunas."))
+    if missing:
+        notes.append(("warn", "Coluna(s) escolhida(s) não vieram nesta coleta e ficaram vazias: "
+                              + ", ".join(missing[:8])
+                              + ". O layout ou a variante mudou no sistema?"))
+    if not parts:
+        notes.append(("warn", "Nenhuma coluna marcada para salvar — abra Destino → Escolher colunas."))
+        return pd.DataFrame(), notes
+    names = unique_columns([n for n, _ in parts])
+    out = pd.DataFrame({n: s.reset_index(drop=True) for n, (_, s) in zip(names, parts)})
+    return out, notes
+
+
+def duplicate_db_names(names: list[str]) -> dict[str, list[str]]:
+    """Nomes diferentes que viram a MESMA coluna no banco (ex.: 'Qtd.' e 'qtd')."""
+    groups: dict[str, list[str]] = {}
+    for n in names:
+        groups.setdefault(db_column_name(n), []).append(n)
+    return {k: v for k, v in groups.items() if len(v) > 1}

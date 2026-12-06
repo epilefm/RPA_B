@@ -10,11 +10,12 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
                                QMessageBox, QPlainTextEdit, QPushButton, QRadioButton,
-                               QScrollArea, QSpinBox, QStackedWidget, QTableWidget,
+                               QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTableWidget,
                                QTableWidgetItem, QTimeEdit, QToolButton, QVBoxLayout, QWidget)
 
 from ..models import (EXTRACT_METHODS, MYSQL_MODES, SCHEDULE_MODES, STEP_TYPES, VKEYS,
-                      WEB_EXTRACT_METHODS, WEB_STEP_TYPES, WEEKDAY_NAMES, MesProfile, Robot, Step)
+                      WEB_EXTRACT_METHODS, WEB_STEP_TYPES, WEEKDAY_NAMES, ColumnRule, MesProfile, Robot,
+                      Step)
 from ..paths import default_export_dir
 from ..sap import templates
 from ..sap.vbs_import import parse_vbs
@@ -457,6 +458,10 @@ class RobotEditor(QDialog):
         self.robot = Robot.from_dict(robot.to_dict())
         self.is_new = is_new
         self.test_df = None
+        self.raw_df = None            # último teste ANTES da escolha de colunas (todas as colunas)
+        self.raw_cols: list[str] = []
+        self.col_rules: list[ColumnRule] = []
+        self.col_new = "ignore"
         self.setWindowTitle(("Novo robô" if is_new else "Editar robô") + f" — {robot.name}")
         self.resize(1180, 780)
         self.setMinimumSize(980, 640)
@@ -549,11 +554,13 @@ class RobotEditor(QDialog):
         ctx.runner.log.connect(self._on_log)
         ctx.runner.finished.connect(self._on_finished)
         ctx.runner.data.connect(self._on_data)
+        ctx.runner.source.connect(self._on_source)
 
     def done(self, r: int) -> None:  # desconecta sinais ao fechar
         for sig, slot in ((self.ctx.runner.log, self._on_log),
                           (self.ctx.runner.finished, self._on_finished),
-                          (self.ctx.runner.data, self._on_data)):
+                          (self.ctx.runner.data, self._on_data),
+                          (self.ctx.runner.source, self._on_source)):
             try:
                 sig.disconnect(slot)
             except (RuntimeError, TypeError):
@@ -802,6 +809,32 @@ class RobotEditor(QDialog):
         lay.setContentsMargins(0, 0, 10, 0)
         lay.addWidget(_section_title("Destino dos dados",
                                      "Escolha Excel, MySQL ou os dois. Cada robô grava na sua própria tabela."))
+        # ---- Colunas (estilo Power Query)
+        cc = Card()
+        h = QHBoxLayout()
+        ic = label()
+        ic.setPixmap(icons.pixmap("table", T.ACCENT, 20))
+        h.addWidget(ic)
+        t = label("Colunas que serão salvas")
+        t.setStyleSheet("font-weight:600;")
+        h.addWidget(t)
+        h.addStretch()
+        self.o_cols_reset = button("Usar todas", "refresh", "",
+                                   "Volta ao padrão: salva todas as colunas, com o nome original")
+        self.o_cols_reset.clicked.connect(self._reset_columns)
+        self.o_cols_btn = button("Escolher colunas…", "table", "Primary",
+                                 "Escolha quais colunas salvar, o nome de cada uma e o tipo")
+        self.o_cols_btn.clicked.connect(self._edit_columns)
+        h.addWidget(self.o_cols_reset)
+        h.addWidget(self.o_cols_btn)
+        cc.lay.addLayout(h)
+        self.o_cols_summary = label("", "Small", wrap=True)
+        self.o_cols_summary.setTextFormat(Qt.TextFormat.RichText)
+        cc.lay.addWidget(self.o_cols_summary)
+        self.o_cols_excel = QCheckBox("Aplicar também no Excel")
+        self.o_cols_excel.setToolTip("Desmarcado: o Excel recebe todas as colunas e só o banco fica com as escolhidas")
+        cc.lay.addWidget(self.o_cols_excel)
+        lay.addWidget(cc)
         # ---- Excel
         xl = Card()
         h = QHBoxLayout()
@@ -832,6 +865,9 @@ class RobotEditor(QDialog):
                                      "planilhas vinculadas). Use um nome sem {hora}.")
         f.addRow("", self.o_overwrite)
         self.o_preview = label("", "Mono")
+        # caminho longo (pasta de rede) não pode alargar a tela e esconder os botões: corta e mostra na dica
+        self.o_preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.o_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         f.addRow("Exemplo", self.o_preview)
         xl.lay.addWidget(self.xl_body)
         lay.addWidget(xl)
@@ -894,13 +930,17 @@ class RobotEditor(QDialog):
         db.lay.addWidget(self.db_body)
         db.lay.addWidget(info_box(
             "A tabela é <b>criada automaticamente</b> na primeira execução, com tipos corretos "
-            "(número, data, texto). Se o SAP trouxer colunas novas, elas são adicionadas sozinhas. "
-            "Nomes de coluna viram <span style='font-family:Consolas'>snake_case</span> sem acento."))
+            "(número, data, texto) e as colunas escolhidas acima. Nomes de coluna viram "
+            "<span style='font-family:Consolas'>snake_case</span> sem acento. Se você mudar as colunas "
+            "de uma tabela que já existe, as novas são adicionadas e as antigas ficam no banco (vazias "
+            "daqui para frente)."))
         lay.addWidget(db)
         lay.addStretch()
 
         self.o_excel.toggled.connect(self.xl_body.setEnabled)
         self.o_mysql.toggled.connect(self.db_body.setEnabled)
+        self.o_mysql.toggled.connect(self._suggest_table)
+        self.o_db.currentIndexChanged.connect(self._update_preview)
         self.o_file.textChanged.connect(self._update_preview)
         self.o_folder.textChanged.connect(self._update_preview)
         self.o_table.textChanged.connect(self._update_preview)
@@ -1218,6 +1258,10 @@ class RobotEditor(QDialog):
         self.o_missing.setCurrentIndex(max(self.o_missing.findData(o.mysql_missing), 0))
         self.o_history.setChecked(o.mysql_history)
         self.o_retention.setCurrentIndex(max(self.o_retention.findData(o.retention_months), 0))
+        self.col_rules = [ColumnRule(c.source, c.name, c.keep, c.type) for c in o.columns]
+        self.col_new = o.columns_new
+        self.o_cols_excel.setChecked(o.columns_excel)
+        self._update_cols_summary()
         s = r.schedule
         mode = s.mode if s.mode in self.s_modes else "manual"
         self.s_group.button(self.s_modes.index(mode)).setChecked(True)
@@ -1269,6 +1313,9 @@ class RobotEditor(QDialog):
         o.mysql_missing = self.o_missing.currentData()
         o.mysql_history = self.o_history.isChecked()
         o.retention_months = int(self.o_retention.currentData() or 0)
+        o.columns = [ColumnRule(c.source, c.name, c.keep, c.type) for c in self.col_rules]
+        o.columns_new = self.col_new
+        o.columns_excel = self.o_cols_excel.isChecked()
         s = r.schedule
         s.mode = self.s_modes[max(self.s_group.checkedId(), 0)]
         s.interval_min = self.s_every.value() * int(self.s_unit.currentData() or 1)
@@ -1497,7 +1544,15 @@ class RobotEditor(QDialog):
         name = render_filename(self.o_file.text().strip() or "{robo}_{data}_{hora}",
                                self.f_name.text().strip() or "robo")
         self.o_preview.setText(str(Path(folder) / f"{name}.xlsx"))
+        self.o_preview.setToolTip(self.o_preview.text())
         t = self.o_table.text().strip()
+        owners = self.ctx.store.table_owners(db_column_name(t), self.robot.id) if t else []
+        owners = [o for o in owners if o.output.mysql_profile == (self.o_db.currentData() or "")]
+        if owners:
+            self.o_table_hint.setText(
+                f"<span style='color:{T.WARNING}'>⚠ O robô '{owners[0].name}' já grava em "
+                f"{db_column_name(t)}. Use outro nome para cada robô ter a sua tabela.</span>")
+            return
         self.o_table_hint.setText(f"Nome final no banco: {db_column_name(t)}" if t else
                                   "Dica: um nome por consulta, ex.: sap_coois_ordens")
 
@@ -1528,10 +1583,15 @@ class RobotEditor(QDialog):
 
     def _pick_keys(self) -> None:
         from ..treatment import db_columns
-        if self.test_df is None or not len(self.test_df.columns):
-            self.ctx.toast("Clique em Testar primeiro — assim eu listo as colunas que o SAP devolveu.", "info")
+        final = self._final_df()
+        if final is not None and len(final.columns):
+            names, sample = [str(c) for c in final.columns], final.head(3)
+        elif self.col_rules:
+            names, sample = [c.final_name for c in self.col_rules if c.keep], None
+        else:
+            self.ctx.toast("Clique em Testar primeiro — assim eu listo as colunas que o sistema devolveu.", "info")
             return
-        cols = db_columns([str(c) for c in self.test_df.columns])
+        cols = db_columns(names)
         current = {c.strip() for c in self.o_keys.text().split(",") if c.strip()}
         dlg = QDialog(self)
         dlg.setWindowTitle("Colunas-chave")
@@ -1542,9 +1602,9 @@ class RobotEditor(QDialog):
         lay.addWidget(label("Juntas elas não podem se repetir. Ex.: material + centro + depósito (+ lote).",
                             "Small", wrap=True))
         lst = QListWidget()
-        sample = self.test_df.head(3)
-        for col, orig in zip(cols, self.test_df.columns):
-            ex = ", ".join(str(v) for v in sample[orig].tolist() if v is not None)[:40]
+        for col, orig in zip(cols, names):
+            ex = ("" if sample is None else
+                  ", ".join(str(v) for v in sample[orig].tolist() if v is not None and str(v) != "nan")[:40])
             it = QListWidgetItem(f"{col}    ·  ex.: {ex}" if ex else col)
             it.setData(Qt.ItemDataRole.UserRole, col)
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -1630,6 +1690,16 @@ class RobotEditor(QDialog):
                 return "Informe o nome da tabela MySQL (aba Destino)."
             if r.output.mysql_mode == "upsert" and not r.output.mysql_keys:
                 return "No modo 'Atualizar por chave' informe as colunas-chave."
+            if r.output.mysql_mode == "upsert" and r.output.columns and r.output.columns_new == "ignore":
+                from ..treatment import db_columns
+                final = set(db_columns([c.final_name for c in r.output.columns if c.keep]))
+                lost = [k.strip() for k in r.output.mysql_keys.split(",")
+                        if k.strip() and db_column_name(k.strip()) not in final]
+                if lost:
+                    return (f"A coluna-chave '{lost[0]}' não está entre as colunas escolhidas. Marque-a em "
+                            "Destino → Escolher colunas ou escolha outra chave.")
+        if r.output.columns and not any(c.keep for c in r.output.columns):
+            return "Nenhuma coluna marcada para salvar (Destino → Escolher colunas)."
         if r.extract.method != "none" and not (r.output.excel_enabled or r.output.mysql_enabled):
             return "Escolha pelo menos um destino: Excel e/ou MySQL (aba Destino)."
         return ""
@@ -1739,5 +1809,94 @@ class RobotEditor(QDialog):
             self._show_test_data()
 
     def _show_test_data(self) -> None:
-        if self.test_df is not None:
-            DataPreviewDialog(self.f_name.text() or "Teste", self.test_df, self).exec()
+        df = self._final_df()
+        if df is not None:
+            DataPreviewDialog(self.f_name.text() or "Teste", df, self).exec()
+
+    # ------------------------------------------------------------------ colunas (estilo Power Query)
+    def _on_source(self, rid: str, payload) -> None:
+        if rid == self.robot.id and isinstance(payload, dict):
+            self.raw_df = payload.get("df")
+            self.raw_cols = list(payload.get("columns") or [])
+            self._update_cols_summary()
+
+    def _decimal_sep(self) -> str:
+        system = self.f_system.currentData() or "SAP"
+        pid = self.f_profile.currentData() or ""
+        prof = next((p for p in self.ctx.store.profiles_for(system) if p.id == pid), None)
+        return getattr(prof, "decimal_sep", ",") or ","
+
+    def _final_df(self):
+        """Dados do último teste como vão ficar no destino, com a escolha de colunas atual."""
+        from ..treatment import apply_columns
+        if self.raw_df is None:
+            return self.test_df
+        if not self.col_rules:
+            return self.raw_df
+        return apply_columns(self.raw_df, self.col_rules, self.col_new, self._decimal_sep(), self.raw_cols)[0]
+
+    def _system_label(self) -> str:
+        return "GMES" if (self.f_system.currentData() or "SAP") == "MES" else "SAP"
+
+    def _update_cols_summary(self) -> None:
+        rules, sysl = self.col_rules, self._system_label()
+        self.o_cols_reset.setVisible(bool(rules))
+        self.o_cols_excel.setEnabled(bool(rules))
+        if not rules:
+            txt = (f"<b>Todas as colunas</b> que o {sysl} devolver, com o nome original. Use <b>Escolher "
+                   "colunas</b> para salvar só as que interessam, dar o nome que a tabela vai ter e definir "
+                   "o tipo — como no Power Query.")
+            if self.raw_cols:
+                txt += f" O último teste trouxe {len(self.raw_cols)} colunas."
+            self.o_cols_summary.setText(txt)
+            return
+        kept = [c for c in rules if c.keep]
+        renamed = sum(1 for c in kept if c.name and c.name != c.source)
+        typed = sum(1 for c in kept if c.type != "auto")
+        parts = [f"<b>{len(kept)} de {len(rules)}</b> colunas"]
+        if renamed:
+            parts.append(f"{renamed} renomeada(s)")
+        if typed:
+            parts.append(f"{typed} com tipo definido")
+        parts.append("colunas novas: " + ("incluídas" if self.col_new == "include" else "ignoradas"))
+        txt = " · ".join(parts)
+        names = ", ".join(c.final_name for c in kept[:8]) + ("…" if len(kept) > 8 else "")
+        txt += f"<br><span style='color:{T.MUTED}'>{names}</span>"
+        if self.raw_cols:
+            known = {db_column_name(c.source) for c in rules}
+            new = [c for c in self.raw_cols if db_column_name(c) not in known]
+            if new:
+                txt += (f"<br><span style='color:{T.INFO}'>O último teste trouxe {len(new)} coluna(s) nova(s) "
+                        "— abra Escolher colunas para decidir.</span>")
+        self.o_cols_summary.setText(txt)
+
+    def _edit_columns(self) -> None:
+        from .columns_dialog import ColumnsDialog
+        if not self.col_rules and self.raw_df is None:
+            self.ctx.toast(f"Clique em Testar primeiro — assim eu leio as colunas que o {self._system_label()} "
+                           "devolve.", "info")
+            return
+        dlg = ColumnsDialog(self.f_name.text().strip() or "robô", self._system_label(), self.col_rules,
+                            self.col_new, self.raw_df, self.raw_cols, self._decimal_sep(), self)
+        if dlg.exec():
+            self.col_rules = dlg.result_rules
+            self.col_new = dlg.result_policy
+            self._update_cols_summary()
+            kept = sum(1 for c in self.col_rules if c.keep)
+            self.ctx.toast(f"{kept} coluna(s) escolhida(s). Clique em Salvar robô para guardar.", "success")
+
+    def _reset_columns(self) -> None:
+        answer = QMessageBox.question(
+            self, "Usar todas as colunas",
+            "Voltar a salvar todas as colunas, com o nome original?\n\n"
+            "A escolha atual (colunas marcadas, nomes e tipos) será descartada.")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.col_rules = []
+        self._update_cols_summary()
+
+    def _suggest_table(self, on: bool) -> None:
+        """Ao ligar o MySQL, sugere uma tabela só deste robô (nunca a de outro robô)."""
+        if on and not self.o_table.text().strip():
+            base = db_column_name(f"{self._system_label().lower()}_{self.f_name.text().strip() or 'robo'}")
+            self.o_table.setText(self.ctx.store.unique_table(base, self.robot.id))

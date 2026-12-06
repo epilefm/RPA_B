@@ -64,6 +64,7 @@ class RunSignals(QObject):
     log = Signal(str, str, str)           # robot_id, nível, mensagem
     finished = Signal(str, dict)          # robot_id, resultado
     data = Signal(str, object)            # robot_id, DataFrame (prévia)
+    source = Signal(str, object)          # robot_id, {"df", "columns"} antes da escolha de colunas (teste)
     thread_released = Signal()            # thread de um robô abandonado finalmente terminou
 
 
@@ -197,7 +198,19 @@ class RobotJob(QRunnable):
                             raise StopRequested() from exc
                         time.sleep(0.5)
 
+            seen = treatment.unique_columns([str(c) for c in df.columns]) if df is not None else []
             df = treatment.clean(df, r.extract, profile.decimal_sep)
+            full = df
+            if self.test:
+                self.signals.source.emit(r.id, {"df": full.head(2000) if full is not None else pd.DataFrame(),
+                                                "columns": seen})
+            if r.output.columns and df is not None and len(df.columns):
+                df, notes = treatment.apply_columns(full, r.output.columns, r.output.columns_new,
+                                                    profile.decimal_sep, seen)
+                for lv, m in notes:
+                    self.log(lv, m)
+                if len(df.columns) and len(full):
+                    self.log("info", f"Colunas escolhidas: {len(df.columns)} de {len(full.columns)}")
             rows = 0 if df is None else len(df)
             self.log("info", f"{rows} linhas × {0 if df is None else len(df.columns)} colunas extraídas")
             if note:
@@ -213,7 +226,7 @@ class RobotJob(QRunnable):
                     self.log("warn", keep)
                     messages.append(keep)
                 else:
-                    messages += self._outputs(df)
+                    messages += self._outputs(df, full)
                     result["excel_path"] = getattr(self, "_excel_path", "")
             elif self.test:
                 messages.append("Teste: nada foi gravado")
@@ -316,12 +329,13 @@ class RobotJob(QRunnable):
         return (f"Tempo máximo de {self.robot.timeout_min} min excedido — robô interrompido "
                 "para não segurar a fila dos outros")
 
-    def _outputs(self, df: pd.DataFrame) -> list[str]:
+    def _outputs(self, df: pd.DataFrame, full: pd.DataFrame | None = None) -> list[str]:
         r, out, msgs = self.robot, self.robot.output, []
         if out.excel_enabled:
             folder = out.excel_folder or self.store.settings.default_excel_folder \
                 or str(default_export_dir())
-            path, warn = excel_out.write_excel(df, folder, out.excel_filename, r.name,
+            xl_df = df if (out.columns_excel or full is None) else full
+            path, warn = excel_out.write_excel(xl_df, folder, out.excel_filename, r.name,
                                                out.excel_overwrite)
             self.log("success", f"Excel salvo: {path}")
             if warn:
@@ -367,6 +381,7 @@ class RunManager(QObject):
     log = Signal(str, str, str)
     finished = Signal(str, dict)
     data = Signal(str, object)
+    source = Signal(str, object)
     busy_changed = Signal()
 
     def __init__(self, store: Store, parent=None):
@@ -383,6 +398,7 @@ class RunManager(QObject):
         self.signals.phase.connect(self._on_phase)
         self.signals.log.connect(self.log)
         self.signals.data.connect(self._on_data)
+        self.signals.source.connect(self.source)
         self.signals.finished.connect(self._on_finished)
         self.signals.thread_released.connect(self._on_thread_released)
         self.watchdog = QTimer(self)

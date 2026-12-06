@@ -62,6 +62,19 @@ class Store:
     def profiles_for(self, system: str) -> list:
         return self.mes_profiles if system == "MES" else self.sap_profiles
 
+    def table_owners(self, table: str, exclude_id: str = "") -> list[Robot]:
+        """Robôs que já gravam nessa tabela MySQL."""
+        return [r for r in self.robots if r.id != exclude_id and r.output.mysql_table
+                and r.output.mysql_table == table]
+
+    def unique_table(self, base: str, exclude_id: str = "") -> str:
+        """Nome de tabela que nenhum outro robô usa: base, base_2, base_3…"""
+        name, n = base, 2
+        while self.table_owners(name, exclude_id):
+            name = f"{base}_{n}"[:60]
+            n += 1
+        return name
+
     def _list_for(self, profile) -> list:
         if isinstance(profile, SapProfile):
             return self.sap_profiles

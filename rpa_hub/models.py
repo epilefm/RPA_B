@@ -105,6 +105,38 @@ class ExtractConfig:
         return _from_dict(ExtractConfig, d)
 
 
+COLUMN_TYPES: dict[str, str] = {
+    "auto": "Automático",
+    "text": "Texto",
+    "int": "Número inteiro",
+    "number": "Número decimal",
+    "date": "Data",
+    "datetime": "Data e hora",
+}
+
+COLUMNS_NEW: dict[str, str] = {
+    "ignore": "Ignorar — a tabela fica só com as colunas escolhidas",
+    "include": "Incluir automaticamente no final",
+}
+
+
+@dataclass
+class ColumnRule:
+    """Uma coluna do resultado (estilo Power Query): fica ou sai, nome no destino e tipo."""
+    source: str                   # nome como vem do SAP/GMES
+    name: str = ""                # nome no Excel/banco ("" = igual à origem)
+    keep: bool = True
+    type: str = "auto"
+
+    @property
+    def final_name(self) -> str:
+        return (self.name or "").strip() or self.source
+
+    @staticmethod
+    def from_dict(d: dict | None) -> "ColumnRule":
+        return _from_dict(ColumnRule, d)
+
+
 @dataclass
 class OutputConfig:
     excel_enabled: bool = True
@@ -120,10 +152,17 @@ class OutputConfig:
     mysql_missing: str = "keep"        # upsert: linhas que sumiram do SAP → keep | delete
     mysql_history: bool = False        # também acumula em <tabela>_historico
     retention_months: int = 0          # acumular/histórico: 0 = guardar para sempre
+    columns: list[ColumnRule] = field(default_factory=list)   # vazio = todas as colunas, como vierem
+    columns_new: str = "ignore"        # coluna nova que aparecer no sistema → ignore | include
+    columns_excel: bool = True         # a escolha de colunas vale também para o Excel
 
     @staticmethod
     def from_dict(d: dict | None) -> "OutputConfig":
-        return _from_dict(OutputConfig, d)
+        d = d or {}
+        o = _from_dict(OutputConfig, {k: v for k, v in d.items() if k != "columns"})
+        o.columns = [ColumnRule.from_dict(c) for c in d.get("columns") or []
+                     if isinstance(c, dict) and c.get("source")]
+        return o
 
 
 WEEKDAY_NAMES = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
