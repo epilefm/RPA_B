@@ -157,11 +157,13 @@ def _run_one(session, step: Step, n: int, value: str, label: str, date_format: s
 
 
 def run_steps(session, steps: list[Step], date_format: str, log: Log,
-              stop: threading.Event | None = None) -> None:
+              stop: threading.Event | None = None, trace=None) -> None:
     active = [s for s in steps if s.enabled]
     for n, step in enumerate(active, start=1):
         if stop is not None and stop.is_set():
             raise StopRequested()
+        if trace is not None:
+            trace.start(f"passo:{n}")
         value = render(step.value, date_format)
         label = step.note or step.type
         t = step.type
@@ -170,6 +172,8 @@ def run_steps(session, steps: list[Step], date_format: str, log: Log,
             continue
         if t not in ("transaction", "variant", "set", "press", "vkey", "select", "call"):
             log("warn", f"[{n}] Tipo de passo desconhecido: {t}")
+            if trace is not None:
+                trace.skip(f"passo:{n}", f"Tipo de passo desconhecido: {t}")
             continue
         try:
             _run_one(session, step, n, value, label, date_format, log)
@@ -183,3 +187,5 @@ def run_steps(session, steps: list[Step], date_format: str, log: Log,
             raise SapError(f"Passo {n} ({label}): SAP retornou erro → {text}")
         if mtype == "W" and text:
             log("warn", f"SAP: {text}")
+            if trace is not None:
+                trace.note(f"Aviso do SAP: {text}")

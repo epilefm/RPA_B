@@ -453,6 +453,23 @@ def acquire_session(profile: SapProfile, visible: bool = False, saplogon_path: s
         return session
 
 
+def screenshot(session, robot_name: str) -> str:
+    """Captura da janela SAP do robô no momento do erro (pop-up na frente, se houver). '' se falhar."""
+    from datetime import datetime
+    from ..paths import logs_dir
+    try:
+        safe = re.sub(r"[^\w-]+", "_", robot_name)[:40]
+        path = logs_dir() / f"erro_{safe}_{datetime.now():%Y%m%d_%H%M%S}.png"
+        wnd = find(session, "wnd[1]") or find(session, "wnd[0]")
+        if wnd is None:
+            return ""
+        saved = wnd.HardCopy(str(path), 2)   # 2 = PNG
+        saved = str(saved or path)
+        return saved if os.path.exists(saved) else ""
+    except Exception:  # noqa: BLE001 - captura é só um extra; nunca derruba o robô
+        return ""
+
+
 def release_session(session, log: Log = _noop) -> None:
     try:
         sid = session.Id

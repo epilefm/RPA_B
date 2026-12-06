@@ -1,15 +1,16 @@
-"""Janela principal: sidebar + páginas + bandeja do sistema."""
+"""Janela principal: sidebar + páginas + bandeja do sistema (modo agente)."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel,
                                QMainWindow, QMenu, QMessageBox, QPushButton, QStackedWidget,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
-from .. import APP_NAME, history
+from .. import APP_NAME, agent, history
 from ..engine.runner import RunManager
 from ..engine.scheduler import Scheduler
+from ..monitor import MonitorPublisher
 from ..sap import gui as sap
 from ..store import Store
 from . import icons
@@ -48,8 +49,10 @@ class MainWindow(QMainWindow):
         self.resize(1360, 860)
         self.setMinimumSize(1080, 680)
 
+        self.sap_state: dict = {"ok": None, "texto": "verificando…"}
         self.runner = RunManager(store, self)
         self.scheduler = Scheduler(store, self.runner, self)
+        self.monitor = MonitorPublisher(store, self.runner, self.scheduler, lambda: dict(self.sap_state), self)
         self.toasts = ToastHost(self)
         self.ctx = AppContext(store, self.runner, self.scheduler, self.toast, self)
 
@@ -77,9 +80,10 @@ class MainWindow(QMainWindow):
         self._build_tray()
         self._build_shortcuts()
         self._cleanup_temp()
-        self.runner.busy_changed.connect(self._update_tray_tooltip)
+        self.runner.busy_changed.connect(self._on_busy)
         self.scheduler.tick.connect(self._update_sched_label)
         self.scheduler.start()
+        self.monitor.start()
         self.probe_timer = QTimer(self)
         self.probe_timer.timeout.connect(self._probe)
         self.probe_timer.start(30_000)
@@ -217,6 +221,7 @@ class MainWindow(QMainWindow):
                 msg = res.get("message", "")
                 self.sap_text.setText("Fechado — o robô abre quando precisar" if "não está aberto" in msg
                                       else msg[:90])
+            self.sap_state = {"ok": bool(res.get("ok")), "texto": self.sap_text.text()}
         run_bg(sap.probe, done)
 
     def _update_sched_label(self) -> None:
@@ -224,97 +229,122 @@ class MainWindow(QMainWindow):
         n = len([r for r in self.store.robots if r.enabled and r.schedule.mode != "manual"])
         self.sched_led.set_color(T.SUCCESS if on and n else T.MUTED)
         self.sched_text.setText(f"Agendador: {n} robô(s)" if on else "Agendador desligado")
+        if hasattr(self, "a_sched"):
+            self._update_tray_tooltip()
 
-    # ------------------------------------------------------------------ bandeja
+    # ------------------------------------------------------------------ bandeja (agente)
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(icons.app_icon(), self)
         menu = QMenu()
+        self.a_status = QAction("", self)
+        self.a_status.setEnabled(False)
+        menu.addAction(self.a_status)
+        menu.addSeparator()
         a_open = QAction("Abrir RPA Hub", self)
         a_open.triggered.connect(self._show)
-        a_quit = QAction("Sair", self)
-        a_quit.triggered.connect(self.quit)
         menu.addAction(a_open)
+        self.a_sched = QAction("", self)
+        self.a_sched.triggered.connect(self._toggle_scheduler)
+        menu.addAction(self.a_sched)
         menu.addSeparator()
+        a_quit = QAction("Sair (encerrar o agente)", self)
+        a_quit.triggered.connect(self.quit)
         menu.addAction(a_quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(
             lambda reason: self._show() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
-        self.tray.setToolTip(APP_NAME)
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
+        self._update_tray_tooltip()
+
+    def _on_busy(self) -> None:
+        self._update_tray_tooltip()
+        agent.keep_awake(self.runner.running_count() > 0)   # PC não dorme com robô rodando
 
     def _update_tray_tooltip(self) -> None:
-        n = self.runner.running_count()
-        self.tray.setToolTip(f"{APP_NAME} — {n} robô(s) em execução" if n else APP_NAME)
+        running, waiting = self.runner.counts()
+        on = self.store.settings.scheduler_enabled
+        parts = [f"{running} executando" if running else "nenhum robô executando"]
+        if waiting:
+            parts.append(f"{waiting} na fila")
+        status = " · ".join(parts) + ("" if on else " · agendador PAUSADO")
+        self.tray.setToolTip(f"{APP_NAME} — {status}")
+        self.a_status.setText(status[:1].upper() + status[1:])
+        self.a_sched.setText("Pausar agendador" if on else "Retomar agendador")
+
+    def _toggle_scheduler(self) -> None:
+        s = self.store.settings
+        s.scheduler_enabled = not s.scheduler_enabled
+        self.store.save()
+        self._update_sched_label()
+        self.monitor.soon()
+        msg = "Agendador retomado — os robôs voltam a rodar nos horários." if s.scheduler_enabled \
+            else "Agendador pausado — nenhum robô roda sozinho até retomar."
+        self.tray.showMessage(APP_NAME, msg, QSystemTrayIcon.MessageIcon.Information, 4000)
 
     def notify_tray(self, title: str, msg: str) -> None:
         if self.tray.isVisible() and not self.isVisible():
             self.tray.showMessage(title, msg, QSystemTrayIcon.MessageIcon.Warning, 6000)
 
+    def notify_restarted(self) -> None:
+        """Aberto pelo vigia (o RPA Hub tinha fechado sem ser pelo Sair)."""
+        if self.tray.isVisible():
+            self.tray.showMessage(APP_NAME, "O RPA Hub foi reaberto automaticamente pelo vigia e já está "
+                                            "rodando os agendamentos.", QSystemTrayIcon.MessageIcon.Information,
+                                  6000)
+
     def _show(self) -> None:
-        self.showNormal()
+        # devolve a janela do jeito que estava (maximizada continua maximizada)
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
-
-    def quit(self) -> None:
-        self._quitting = True
-        self.close()
 
     def bring_to_front(self) -> None:
         """Chamado quando o usuário abre o RPA Hub de novo com ele já rodando."""
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
+        self._show()
 
-    def _ask_close_mode(self) -> bool:
-        """Primeira vez fechando: pergunta. Retorna True = ir para a bandeja."""
-        s = self.store.settings
-        box = QMessageBox(self)
+    def quit(self) -> None:
+        """Encerrar de verdade: só pelo menu da bandeja (ou Gerenciador de Tarefas)."""
+        running, waiting = self.runner.counts()
+        box = QMessageBox(self if self.isVisible() else None)
         box.setWindowTitle(APP_NAME)
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setText("Fechar o RPA Hub ou deixar rodando em segundo plano?")
-        box.setInformativeText(
-            "Em segundo plano os robôs agendados continuam executando. O ícone fica na bandeja do "
-            "Windows (setinha ^ perto do relógio) — clique nele para reabrir, ou abra o RPA Hub de novo.")
-        tray_btn = box.addButton("Manter em segundo plano", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Sair", QMessageBox.ButtonRole.DestructiveRole)
-        cancel = box.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
-        remember = QCheckBox("Não perguntar de novo (dá para mudar em Configurações)")
-        box.setCheckBox(remember)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("Encerrar o RPA Hub?")
+        info = "Os robôs agendados param de rodar até alguém abrir o RPA Hub de novo"
+        if self.store.settings.autostart:
+            info += " (ou até o próximo login no Windows)"
+        info += "."
+        if running or waiting:
+            info += f"\n\n{running + waiting} robô(s) em execução/na fila serão interrompidos."
+        box.setInformativeText(info)
+        yes = box.addButton("Encerrar", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
         box.exec()
-        clicked = box.clickedButton()
-        if clicked is cancel:
-            return None  # type: ignore[return-value]
-        to_tray = clicked is tray_btn
-        if remember.isChecked():
-            s.close_asked = True
-            s.close_to_tray = to_tray
-            self.store.save()
-        return to_tray
+        if box.clickedButton() is not yes:
+            return
+        agent.mark_user_quit()   # o vigia não reabre: foi de propósito
+        self._quitting = True
+        self.close()
 
     def closeEvent(self, e) -> None:  # noqa: N802
-        s = self.store.settings
         if not self._quitting and self.tray.isVisible():
-            to_tray = s.close_to_tray
-            if not s.close_asked:
-                to_tray = self._ask_close_mode()
-                if to_tray is None:
-                    e.ignore()
-                    return
-            if to_tray:
-                e.ignore()
-                self.hide()
-                if not self._tray_hint_shown:
-                    self.tray.showMessage(APP_NAME, "Rodando em segundo plano — os agendamentos seguem "
-                                                    "ativos. Clique no ícone para reabrir.",
-                                          QSystemTrayIcon.MessageIcon.Information, 4000)
-                    self._tray_hint_shown = True
-                return
+            # agente: o X só esconde a janela — robôs e agendamentos continuam
+            e.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self.tray.showMessage(APP_NAME, "O RPA Hub continua rodando em segundo plano. Clique no ícone "
+                                                "para abrir; para encerrar, clique com o botão direito → Sair.",
+                                      QSystemTrayIcon.MessageIcon.Information, 5000)
+                self._tray_hint_shown = True
+            return
         self.scheduler.stop()
         if self.runner.running_count():
             self.toast("Aguardando robôs finalizarem…", "info")
             QApplication.processEvents()
         self.runner.wait_all(20_000)
+        agent.keep_awake(False)
+        self.monitor.shutdown()
         self.tray.hide()
         e.accept()
         QApplication.quit()

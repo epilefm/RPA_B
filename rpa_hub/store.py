@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import threading
 from dataclasses import asdict
 from pathlib import Path
 
-from .models import AppSettings, MesProfile, MySqlProfile, Robot, SapProfile
+from .models import AppSettings, MesProfile, MySqlProfile, Robot, SapProfile, new_id
 from .paths import data_dir
 
 
@@ -25,6 +27,7 @@ class Store:
     def load(self) -> None:
         with self._lock:
             if not self.path.exists():
+                self._migrate()
                 return
             raw = json.loads(self.path.read_text(encoding="utf-8") or "{}")
             self.settings = AppSettings.from_dict(raw.get("settings"))
@@ -32,6 +35,25 @@ class Store:
             self.mes_profiles = [MesProfile.from_dict(p) for p in raw.get("mes_profiles", [])]
             self.mysql_profiles = [MySqlProfile.from_dict(p) for p in raw.get("mysql_profiles", [])]
             self.robots = [Robot.from_dict(r) for r in raw.get("robots", [])]
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Identidade do agente e códigos dos robôs (instalações antigas não tinham)."""
+        with self._lock:
+            changed = False
+            s = self.settings
+            if not s.agent_id:
+                s.agent_id = new_id()
+                changed = True
+            if not s.agent_name:
+                s.agent_name = (os.environ.get("COMPUTERNAME") or "agente").upper()
+                changed = True
+            for r in self.robots:
+                if not r.code:
+                    r.code = self.next_code(r.system)
+                    changed = True
+            if changed:   # o ID do agente precisa ser o mesmo em toda abertura
+                self.save()
 
     def save(self) -> None:
         with self._lock:
@@ -62,6 +84,17 @@ class Store:
     def profiles_for(self, system: str) -> list:
         return self.mes_profiles if system == "MES" else self.sap_profiles
 
+    def next_code(self, system: str) -> str:
+        """Próximo código livre do sistema: SAP-001, SAP-002… / MES-001…"""
+        prefix = "MES" if system == "MES" else "SAP"
+        used = [int(m.group(1)) for r in self.robots
+                if (m := re.fullmatch(rf"{prefix}-(\d+)", (r.code or "").strip().upper()))]
+        return f"{prefix}-{max(used, default=0) + 1:03d}"
+
+    def code_owner(self, code: str, exclude_id: str = "") -> Robot | None:
+        c = code.strip().upper()
+        return next((r for r in self.robots if r.id != exclude_id and r.code.strip().upper() == c), None)
+
     def table_owners(self, table: str, exclude_id: str = "") -> list[Robot]:
         """Robôs que já gravam nessa tabela MySQL."""
         return [r for r in self.robots if r.id != exclude_id and r.output.mysql_table
@@ -84,6 +117,8 @@ class Store:
 
     def upsert_robot(self, robot: Robot) -> None:
         with self._lock:
+            if not robot.code.strip() or self.code_owner(robot.code, robot.id):
+                robot.code = self.next_code(robot.system)
             for i, r in enumerate(self.robots):
                 if r.id == robot.id:
                     self.robots[i] = robot

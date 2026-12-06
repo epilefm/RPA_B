@@ -597,7 +597,17 @@ class RobotEditor(QDialog):
         self.f_minutes.setRange(0, 600)
         self.f_minutes.setSuffix(" min")
         self.f_enabled = QCheckBox("Robô ativo (agendamento liga/desliga por aqui)")
+        self.f_code = QLineEdit()
+        self.f_code.setMaxLength(30)
+        self.f_code.setPlaceholderText("automático (ex.: SAP-001)")
+        self.f_owner = QLineEdit()
+        self.f_owner.setMaxLength(100)
+        self.f_owner.setPlaceholderText("quem cuida deste robô (aparece no monitoramento)")
         form.addRow("Nome", self.f_name)
+        form.addRow("Código", _with_hint(
+            self.f_code, "Identifica o robô na intranet e nos logs (ex.: SAP-001). Único neste agente — "
+                         "deixe vazio para gerar sozinho."))
+        form.addRow("Responsável", self.f_owner)
         form.addRow("Descrição", self.f_desc)
         form.addRow("Sistema", self.f_system)
         self.f_profile_label = label("Conexão SAP")
@@ -1215,6 +1225,8 @@ class RobotEditor(QDialog):
     def _load(self) -> None:
         r = self.robot
         self.f_name.setText(r.name)
+        self.f_code.setText(r.code)
+        self.f_owner.setText(r.owner)
         self.f_desc.setText(r.description)
         system = r.system if r.system in ("SAP", "MES") else "SAP"
         self.f_system.blockSignals(True)
@@ -1282,6 +1294,8 @@ class RobotEditor(QDialog):
     def _collect(self) -> Robot:
         r = Robot.from_dict(self.robot.to_dict())
         r.name = self.f_name.text().strip() or "Robô sem nome"
+        r.code = self.f_code.text().strip().upper()
+        r.owner = self.f_owner.text().strip()
         r.description = self.f_desc.text().strip()
         r.system = self.f_system.currentData() or "SAP"
         r.profile_id = self.f_profile.currentData() or ""
@@ -1731,6 +1745,11 @@ class RobotEditor(QDialog):
         err = self._validate(r)
         if err:
             QMessageBox.warning(self, "Revise o robô", err)
+            return
+        other = self.ctx.store.code_owner(r.code, r.id) if r.code else None
+        if other is not None:
+            QMessageBox.warning(self, "Revise o robô", f"O código {r.code} já é do robô '{other.name}'. "
+                                "Use outro ou deixe vazio para gerar sozinho.")
             return
         conflicts = self._conflicts(r)
         if conflicts:

@@ -241,7 +241,9 @@ class RobotCard(QFrame):
         group = robot.exclusive_group.strip()
         self.chip_group.setText(f"Fila: {group}"[:22])
         self.chip_group.setVisible(bool(group))
-        self.chip_sys.setText(robot.system)
+        self.chip_sys.setText(robot.code or robot.system)
+        self.chip_sys.setToolTip(f"{robot.system} · código {robot.code}"
+                                 + (f" · responsável: {robot.owner}" if robot.owner else ""))
         is_mes = robot.system == "MES"
         self.avatar.setPixmap(icons.pixmap("factory" if is_mes else "bot",
                                            "#86efac" if is_mes else "#9cc0ff", 20))

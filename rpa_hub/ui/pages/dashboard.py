@@ -197,7 +197,7 @@ class DashboardPage(QWidget):
         for r in self.ctx.store.robots:
             card = self.cards.get(r.id)
             if card:
-                match_text = not t or t in r.name.lower() or t in r.description.lower()
+                match_text = not t or t in r.name.lower() or t in r.description.lower()                     or t in (r.code or "").lower()
                 match_sys = not self.sys_filter or (r.system or "SAP") == self.sys_filter
                 card.setVisible(match_text and match_sys)
 
@@ -314,8 +314,10 @@ class DashboardPage(QWidget):
             self.ctx.toast(f"{name}: {result.get('rows', 0)} linhas em {result.get('duration')} s", "success")
         elif st == "error":
             extra = " — atualize a senha em Conexões." if result.get("password_expired") else ""
-            self.ctx.toast(f"{name}: {result.get('message', '')[:160]}{extra}", "error")
-            self.ctx.window.notify_tray(f"Falha: {name}", result.get("message", "")[:200])
+            where = f" [parou em: {result['failed_step'][:60]}]" if result.get("failed_step") else ""
+            self.ctx.toast(f"{name}: {result.get('message', '')[:160]}{extra}{where}", "error")
+            stop_at = f"Parou em: {result['failed_step']}. " if result.get("failed_step") else ""
+            self.ctx.window.notify_tray(f"Falha: {name}", stop_at + result.get("message", "")[:200])
         elif st == "warning":
             self.ctx.toast(f"{name}: nenhum dado retornado. {result.get('message', '')[:120]}", "warn")
         self.refresh_status()

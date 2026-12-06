@@ -9,6 +9,26 @@ pip install -r requirements.txt
 python main.py            (ou dê dois cliques em "Abrir RPA Hub.bat")
 ```
 
+## Modo agente (sempre rodando)
+
+- **O X da janela não fecha o RPA Hub.** A janela some e ele continua na bandeja do Windows (perto do
+  relógio) rodando os agendamentos. Clique no ícone para abrir.
+- **Encerrar de verdade:** botão direito no ícone → **Sair**. Ele pede confirmação e avisa se há robô
+  rodando. O Gerenciador de Tarefas também encerra.
+- O menu da bandeja mostra quantos robôs estão rodando e tem **Pausar/Retomar agendador**.
+- **Configurações → Agente:**
+  - **Iniciar junto com o Windows:** abre **maximizado** ao entrar no Windows. Usa o Agendador de
+    Tarefas do Windows (pasta *RPA Hub*). Se a empresa bloquear o Agendador, usa a inicialização do
+    Windows.
+  - **Vigia:** a cada 5 min confere se o RPA Hub está aberto e, se não estiver, abre na bandeja (ex.:
+    depois de um travamento). Se você escolheu **Sair**, o vigia respeita e não reabre até o próximo
+    login ou até alguém abrir o app. Encerrar pelo Gerenciador de Tarefas conta como travamento: o
+    vigia reabre.
+- Com robô rodando, o Windows não entra em suspensão.
+- O SAP GUI precisa de um usuário **logado** no Windows, então o agente roda na sessão do usuário (não
+  como serviço). No servidor 24 h, deixe o usuário logado. Com a tela bloqueada geralmente funciona,
+  mas teste uma vez.
+
 ## Configuração única do SAP GUI (por computador)
 
 1. **SAP GUI → Opções → Acessibilidade e Scripts → Scripts**: marque *Ativar scripts* e
@@ -91,6 +111,21 @@ Windows). Não precisa de API.
 3. Troque datas fixas por variáveis (`{hoje}`, `{hoje-7}`…), escolha o destino
    (Excel/MySQL), o agendamento, e **Testar**.
 
+### Navegador reserva
+
+Às vezes o site deixa de abrir num navegador e continua abrindo em outro. Em **Conexões → MES**:
+
+- **Navegador** preferido: Edge, Chrome, **Chromium embutido** ou **Firefox embutido**. Os embutidos
+  são do próprio robô, independentes do Edge/Chrome do PC (e o Firefox usa outro motor).
+- **Tentar nos outros** (ligado por padrão): se o preferido não abrir, travar ou não carregar o
+  sistema, o robô tenta sozinho no próximo (Edge → Chrome → Chromium → Firefox) e **lembra por 6 h**
+  qual funcionou. Depois disso, volta a tentar o preferido. O card da conexão mostra
+  "⚠ usando Chrome — o Edge falhou há pouco".
+- **Nenhum navegador abriu o sistema?** Então o problema é o sistema, a rede ou a VPN, não o navegador.
+  A execução é marcada como *Sistema fora do ar ou sem rede*.
+- Erro **dentro** da tela (campo não encontrado) não troca de navegador: é ajuste da automação.
+- **Instalar navegadores reserva** baixa o Chromium e o Firefox embutidos (~300 MB, uma vez por PC).
+
 ### Proteções da automação web
 
 | Situação | O que o robô faz |
@@ -139,6 +174,34 @@ python tools/mock_gmes.py        →  http://localhost:8765   (demo / demo123)
 - **Foco:** contorno visível ao navegar com Tab; os botões só com ícone têm nome para leitores de tela.
 - **Tamanho da interface:** 100% a 175% (Configurações).
 - **Avisos:** os de erro ficam 10 s na tela; clique fecha.
+
+## Onde o robô parou (rastro por etapa)
+
+Cada execução registra **cada etapa**: fila, login, cada passo, extração, tratamento, Excel e MySQL.
+Para cada uma ficam o status, o horário, a duração e a mensagem. Em **Execuções**, a coluna
+**Parou em** mostra a etapa da falha. Dê duplo clique para ver:
+
+- todas as etapas, com ✔ ok · ✖ erro · ○ não executado;
+- **o tipo da falha** (login/senha, sistema fora do ar, navegador, SAP GUI, passo da automação, banco,
+  Excel, tempo máximo…) e **o que fazer**;
+- o resultado de cada destino, com a **conferência no banco**: depois de gravar, o robô conta as
+  linhas desta coleta no MySQL e avisa se não bater;
+- novas tentativas e trocas de navegador;
+- **a captura da tela** no momento do erro (MES e SAP);
+- **Copiar detalhes**, que copia tudo em JSON para mandar a quem for analisar.
+
+## Identificação e monitoramento (intranet)
+
+- Cada RPA Hub é um **agente**, com ID e nome (Configurações). Cada robô tem um **código** (`SAP-001`,
+  `MES-002`…) e um **responsável** (editor → Geral).
+- As tabelas que os robôs criam no MySQL ganham um comentário com o código, o agente e o responsável.
+- **Configurações → Monitoramento** publica o estado de tudo a cada 30 s (10 s com robô rodando):
+  agentes online/sem sinal, robôs (executando, na fila, ok, falhando, atrasado, pausado), cada
+  execução com as etapas e o que foi gravado em cada destino.
+  - **JSON:** `status_<AGENTE>.json` numa pasta (pode ser de rede).
+  - **MySQL:** tabelas `rpa_agentes`, `rpa_robos` e `rpa_execucoes` no banco da intranet. Vários PCs
+    gravam no mesmo banco. Se o banco cair, nada se perde.
+- Formato, consultas prontas e exemplo de rota para a intranet: **[docs/MONITORAMENTO.md](docs/MONITORAMENTO.md)**.
 
 ## Senha
 
@@ -214,8 +277,11 @@ esquerda (material `000000000012345`) continuam como texto.
 ## Estrutura
 
 ```
-main.py                     entrada, instância única, log de erros
+main.py                     entrada, instância única, --startup / --watchdog, log de erros
 rpa_hub/
+  agent.py                  modo agente: iniciar com o Windows, vigia, não dormir com robô rodando
+  trace.py                  rastro por etapa + tipo da falha
+  monitor.py                status para a intranet (JSON + tabelas rpa_* no MySQL)
   models.py store.py        robôs, perfis, configurações (data.json em %APPDATA%\RPAHub)
   vault.py                  senhas no Gerenciador de Credenciais do Windows
   history.py                histórico (SQLite)

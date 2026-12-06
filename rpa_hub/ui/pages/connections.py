@@ -230,8 +230,17 @@ class MesProfileDialog(QDialog):
         self.browser = QComboBox()
         self.browser.addItem("Microsoft Edge (já vem no Windows)", "msedge")
         self.browser.addItem("Google Chrome", "chrome")
-        self.browser.addItem("Chromium do Playwright (precisa 'playwright install')", "chromium")
+        self.browser.addItem("Chromium embutido (do robô, independente do Edge/Chrome do PC)", "chromium")
+        self.browser.addItem("Firefox embutido (motor diferente — bom quando o site falha nos outros)", "firefox")
         self.browser.setCurrentIndex(max(self.browser.findData(p.browser), 0))
+        self.fallback = QCheckBox("Se este navegador não abrir, travar ou não carregar o sistema, tentar "
+                                  "sozinho nos outros (e lembrar por 6 h qual funcionou)")
+        self.fallback.setChecked(getattr(p, "browser_fallback", True))
+        self.install_lbl = label("", "Small", wrap=True)
+        self.install_btn = button("Instalar navegadores reserva", "down",
+                                  "", "Baixa o Chromium e o Firefox do robô (uma vez por PC, ~300 MB)")
+        self.install_btn.clicked.connect(self._install_browsers)
+        self._refresh_install_label()
         self.parallel = QSpinBox()
         self.parallel.setRange(1, 10)
         self.parallel.setValue(p.max_parallel)
@@ -247,6 +256,11 @@ class MesProfileDialog(QDialog):
         self.dec.addItem("1,234.56  (ponto decimal)", ".")
         self.dec.setCurrentIndex(0 if p.decimal_sep == "," else 1)
         f2.addRow("Navegador", self.browser)
+        f2.addRow("", self.fallback)
+        inst = QHBoxLayout()
+        inst.addWidget(self.install_lbl, 1)
+        inst.addWidget(self.install_btn)
+        f2.addRow("Reservas", inst)
         f2.addRow("Robôs simultâneos", self.parallel)
         f2.addRow("Espera máxima", self.timeout)
         f2.addRow("Formato de data", self.date_fmt)
@@ -289,6 +303,33 @@ class MesProfileDialog(QDialog):
         test.clicked.connect(self._test)
         _footer(self, lay, extra=test).clicked.connect(self._save)
 
+    def _refresh_install_label(self) -> None:
+        have = [n for n in ("chromium", "firefox") if mes_web.browser_installed(n)]
+        missing = [n for n in ("chromium", "firefox") if n not in have]
+        if not missing:
+            self.install_lbl.setText("Chromium e Firefox do robô instalados — Edge → Chrome → Chromium → Firefox.")
+            self.install_btn.setVisible(False)
+        else:
+            self.install_lbl.setText("Instalados: Edge e Chrome do PC"
+                                     + (", " + ", ".join(mes_web.BROWSERS[n] for n in have) if have else "")
+                                     + ". Faltam: " + ", ".join(mes_web.BROWSERS[n] for n in missing) + ".")
+
+    def _install_browsers(self) -> None:
+        self.install_btn.setEnabled(False)
+        self.install_lbl.setText("Baixando navegadores reserva… pode levar alguns minutos.")
+        missing = [n for n in ("chromium", "firefox") if not mes_web.browser_installed(n)]
+
+        def work() -> str:
+            return " ".join(mes_web.install_browser(n) for n in missing)
+
+        def done(res, err):
+            self.install_btn.setEnabled(True)
+            self._refresh_install_label()
+            if err:
+                self.install_lbl.setText(f"⚠ {err[:300]}  (a rede da empresa pode bloquear o download)")
+
+        run_bg(work, done)
+
     def _apply(self) -> MesProfile:
         p = MesProfile.from_dict(self.profile.__dict__.copy())
         p.name = self.name.text().strip() or "GMES"
@@ -296,6 +337,7 @@ class MesProfileDialog(QDialog):
         p.login_url = self.login_url.text().strip()
         p.user = self.user.text().strip()
         p.browser = self.browser.currentData()
+        p.browser_fallback = self.fallback.isChecked()
         p.max_parallel = self.parallel.value()
         p.timeout_s = self.timeout.value()
         p.date_format = self.date_fmt.currentText()
@@ -538,6 +580,12 @@ class ConnectionsPage(QWidget):
                      ("🔒 Senha salva no cofre" if has_pw else "⚠ Senha não cadastrada")
                      + ("  ·  sessão ativa salva" if session else "")
                      + f"  ·  {'invisível' if p.headless else 'visível'} · até {p.max_parallel} robôs"]
+            using, broke = mes_web.browser_in_use(p)
+            nav = mes_web.BROWSERS.get(p.browser, p.browser) + (" + reservas" if p.browser_fallback else "")
+            if using != p.browser:
+                nav += (f"  ·  ⚠ usando {mes_web.BROWSERS.get(using, using)} — o "
+                        f"{mes_web.BROWSERS.get(broke or p.browser, '')} falhou há pouco")
+            lines.append("Navegador: " + nav)
             card = ProfileCard("factory", T.SUCCESS, p.name, lines)
             t = button("Testar login", "zap")
             t.clicked.connect(lambda _=False, p=p, c=card: self._test_mes(p, c))

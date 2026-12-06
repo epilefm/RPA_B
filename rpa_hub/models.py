@@ -1,6 +1,7 @@
 ﻿"""Modelos de dados: robôs, passos, perfis de conexão e configurações."""
 from __future__ import annotations
 
+import getpass
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
@@ -9,6 +10,13 @@ from typing import Any
 
 def new_id() -> str:
     return uuid.uuid4().hex[:12]
+
+
+def _windows_user() -> str:
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _from_dict(cls, data: dict | None):
@@ -258,6 +266,8 @@ class Robot:
     exclusive_group: str = ""     # robôs com a mesma fila nunca rodam juntos (um espera o outro)
     timeout_min: int = 20         # tempo máximo; passou disso é interrompido e libera a vaga
     retries: int = 1              # falha passageira (rede, tela lenta) → tenta de novo N vezes
+    code: str = ""                # código curto e único neste agente (SAP-001, MES-002…) — vazio = automático
+    owner: str = field(default_factory=lambda: _windows_user())   # responsável (quem chamar se falhar)
     created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
 
     def to_dict(self) -> dict[str, Any]:
@@ -276,6 +286,7 @@ class Robot:
     def clone(self) -> "Robot":
         c = Robot.from_dict(self.to_dict())
         c.id = new_id()
+        c.code = ""   # a cópia ganha o próximo código livre ao salvar
         c.name = f"{self.name} (cópia)"
         c.created_at = datetime.now().isoformat(timespec="seconds")
         return c
@@ -314,7 +325,8 @@ class MesProfile:
     password_selector: str = ""   # campo senha  (vazio = input[type=password])
     submit_selector: str = ""     # botão entrar (vazio = botão submit / "Entrar")
     logged_selector: str = ""     # opcional: elemento que só existe logado (ex.: text=Sair)
-    browser: str = "msedge"       # msedge | chrome | chromium
+    browser: str = "msedge"       # navegador preferido: msedge | chrome | chromium | firefox
+    browser_fallback: bool = True  # se o preferido não abrir/carregar o sistema, tenta os outros
     headless: bool = True         # True = navegador invisível (segundo plano)
     max_parallel: int = 3         # robôs simultâneos neste sistema
     date_format: str = "YYYY-MM-DD"   # campos <input type=date> exigem AAAA-MM-DD
@@ -346,11 +358,21 @@ class AppSettings:
     default_excel_folder: str = ""
     max_parallel: int = 3
     scheduler_enabled: bool = True
-    close_to_tray: bool = True
-    close_asked: bool = False     # já perguntou "bandeja ou sair" ao fechar
+    close_to_tray: bool = True    # legado: hoje o X SEMPRE manda para a bandeja (agente)
+    close_asked: bool = False     # legado
     ui_scale: int = 100           # tamanho da interface em % (acessibilidade / monitores grandes)
     saplogon_path: str = ""
     keep_temp_files: bool = False
+    # agente (segundo plano)
+    autostart: bool = False       # inicia junto com o Windows (abre maximizado)
+    auto_restart: bool = True     # vigia: reabre se o app fechar sem ser pelo "Sair"
+    # identificação e monitoramento (intranet)
+    agent_id: str = ""            # gerado uma vez por instalação — identifica este PC/servidor
+    agent_name: str = ""          # nome amigável (padrão: nome do computador)
+    monitor_json: bool = True     # grava status_<agente>.json a cada 30 s
+    monitor_json_dir: str = ""    # vazio = %APPDATA%/RPAHub/monitor
+    monitor_mysql: bool = False   # envia para as tabelas rpa_agentes / rpa_robos / rpa_execucoes
+    monitor_mysql_profile: str = ""
 
     @staticmethod
     def from_dict(d: dict) -> "AppSettings":

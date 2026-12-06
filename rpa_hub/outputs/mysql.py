@@ -171,9 +171,14 @@ def _ensure_unique(cur, table: str, key_cols: list[str]) -> None:
 
 def write(df: pd.DataFrame, profile: MySqlProfile, password: str, table: str, mode: str,
           keys: str = "", add_ts: bool = True, missing: str = "keep",
-          retention_months: int = 0) -> dict:
-    """Grava e devolve {'rows', 'inserted', 'changed', 'deleted', 'purged'}."""
-    result: dict = {"rows": 0, "inserted": 0, "changed": 0, "deleted": 0, "purged": 0, "altered": []}
+          retention_months: int = 0, comment: str = "") -> dict:
+    """Grava e devolve {'rows', 'inserted', 'changed', 'deleted', 'purged', 'verified'}.
+
+    verified = linhas desta coleta que estão no banco DEPOIS do commit (conferência); None quando não
+    dá para conferir (modo acumular sem a coluna coletado_em).
+    comment  = comentário da tabela (identifica qual robô/agente grava nela)."""
+    result: dict = {"rows": 0, "inserted": 0, "changed": 0, "deleted": 0, "purged": 0, "altered": [],
+                    "verified": None}
     table = db_column_name(table)
     data = df.copy() if df is not None else pd.DataFrame()
     data.columns = db_columns([str(c) for c in data.columns])
@@ -231,6 +236,8 @@ def write(df: pd.DataFrame, profile: MySqlProfile, password: str, table: str, mo
                 result["altered"] = _widen_columns(cur, table, data, key_cols, ts_cols)
                 if key_cols:
                     _ensure_unique(cur, table, key_cols)
+            if comment:
+                _set_comment(cur, table, comment)
             conn.commit()   # DDL faz commit implícito no MySQL
 
             if mode == "replace":
@@ -268,9 +275,40 @@ def write(df: pd.DataFrame, profile: MySqlProfile, password: str, table: str, mo
                     f"DELETE FROM {_q(table)} WHERE {_q(TS_COLUMN)} < DATE_SUB(%s, INTERVAL %s MONTH)",
                     (now, int(retention_months)))
         conn.commit()
+        result["verified"] = _verify(conn, table, mode, add_ts, now)
         return result
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
+
+
+def _verify(conn, table: str, mode: str, add_ts: bool, now: datetime) -> int | None:
+    """Conta, já gravado, o que esta coleta deixou no banco."""
+    try:
+        with conn.cursor() as cur:
+            if add_ts:
+                cur.execute(f"SELECT COUNT(*) FROM {_q(table)} WHERE {_q(TS_COLUMN)} = %s", (now,))
+            elif mode == "replace":
+                cur.execute(f"SELECT COUNT(*) FROM {_q(table)}")
+            else:
+                return None
+            row = cur.fetchone()
+        conn.commit()
+        return int(row[0]) if row else 0
+    except Exception:  # noqa: BLE001 - a conferência nunca derruba uma gravação que deu certo
+        return None
+
+
+def _set_comment(cur, table: str, comment: str) -> None:
+    """Só altera quando muda (ALTER TABLE … COMMENT é rápido, mas não precisa rodar toda vez)."""
+    comment = comment[:1000]
+    try:
+        cur.execute("SELECT TABLE_COMMENT FROM information_schema.TABLES "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s", (table,))
+        row = cur.fetchone()
+        if row is not None and (row[0] or "") != comment:
+            cur.execute(f"ALTER TABLE {_q(table)} COMMENT = %s", (comment,))
+    except Exception:  # noqa: BLE001 - sem permissão de ALTER: segue sem o comentário
+        pass

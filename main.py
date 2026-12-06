@@ -1,4 +1,11 @@
-"""RPA Hub — ponto de entrada.   python main.py"""
+"""RPA Hub — ponto de entrada.   python main.py
+
+Argumentos (usados pelas tarefas do Agendador do Windows — ver rpa_hub/agent.py):
+  --startup    login no Windows: abre maximizado (se já estiver aberto, não faz nada)
+  --watchdog   vigia: se o RPA Hub não estiver aberto (e o usuário não tiver escolhido Sair), abre na
+               bandeja; se estiver aberto, sai na hora
+  --minimized  abre escondido na bandeja
+"""
 from __future__ import annotations
 
 import ctypes
@@ -11,7 +18,7 @@ from PySide6.QtCore import QLockFile
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from rpa_hub import APP_NAME
+from rpa_hub import APP_NAME, agent
 from rpa_hub.paths import data_dir, logs_dir
 
 
@@ -38,6 +45,14 @@ def _apply_ui_scale() -> None:
 
 
 def main() -> int:
+    watchdog = "--watchdog" in sys.argv
+    startup = "--startup" in sys.argv
+    if watchdog and (agent.is_running() or agent.user_quit()):
+        return 0   # já está aberto, ou alguém escolheu "Sair" — o vigia não insiste
+    if (startup or watchdog) and agent.is_running():
+        return 0
+    if not watchdog:
+        agent.clear_user_quit()   # abriu de novo (ou logon): o vigia volta a valer
     logging.basicConfig(filename=logs_dir() / "app.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     sys.excepthook = _excepthook
@@ -54,6 +69,7 @@ def main() -> int:
     # Já está aberto (talvez escondido na bandeja)? Pede para ele mostrar a janela e sai.
     if _signal_running_instance():
         return 0
+    agent.hold_mutex()
     lock = QLockFile(str(data_dir() / "rpahub.lock"))
     if not lock.tryLock(100):
         QMessageBox.information(
@@ -84,10 +100,14 @@ def main() -> int:
 
     server.newConnection.connect(_on_connection)
 
-    if "--minimized" in sys.argv:
+    if watchdog:
+        logging.warning("Reaberto pelo vigia (o RPA Hub tinha fechado sem ser pelo Sair).")
+        win.hide()
+        win.notify_restarted()
+    elif "--minimized" in sys.argv:
         win.hide()
     else:
-        win.show()
+        win.showMaximized()
     code = app.exec()
     server.close()
     lock.unlock()

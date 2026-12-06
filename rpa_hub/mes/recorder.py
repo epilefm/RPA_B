@@ -17,7 +17,7 @@ from pathlib import Path
 
 from ..models import MesProfile, Step
 from ..paths import temp_dir
-from .web import CHANNELS, state_path
+from .web import CHANNELS, browser_in_use, state_path
 
 ACTIONS = {"click": "click", "dblclick": "click", "fill": "fill", "select_option": "select",
            "check": "check", "uncheck": "uncheck", "press": "press", "set_checked": "check"}
@@ -220,9 +220,13 @@ def start_recorder(profile: MesProfile) -> tuple[subprocess.Popen, Path]:
     out.unlink(missing_ok=True)
     cmd = [sys.executable, "-m", "playwright", "codegen", "--target", "python", "-o", str(out),
            "--lang", "pt-BR", "--viewport-size", "1440,900"]
-    channel = CHANNELS.get(profile.browser, "msedge")
-    if channel:
-        cmd += ["--channel", channel]
+    name, _ = browser_in_use(profile)   # se o preferido está falhando, grava no que funciona
+    if name == "firefox":
+        cmd += ["--browser", "firefox"]
+    else:
+        channel = CHANNELS.get(name, "msedge")
+        if channel:
+            cmd += ["--channel", channel]
     sp = state_path(profile.id)
     if sp.exists():
         cmd += ["--load-storage", str(sp)]

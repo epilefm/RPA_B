@@ -7,13 +7,20 @@ Como roda vários robôs ao mesmo tempo sem um atrapalhar o outro:
     para não logarem todos juntos) e os demais reaproveitam.
   * Downloads (Excel/CSV) são capturados direto, sem janela "Salvar como".
   * Em erro, uma captura da tela é salva em logs/ para mostrar onde travou.
+  * Navegador reserva: se o preferido (ex.: Edge) não abrir, travar ou não carregar o sistema, o
+    robô tenta sozinho no próximo (Chrome → Chromium embutido → Firefox embutido) e lembra por
+    algumas horas qual funcionou. Se NENHUM abrir o sistema, o problema é o sistema/rede, não o
+    navegador — e a mensagem diz isso.
 """
 from __future__ import annotations
 
 import ast
+import glob
 import hashlib
 import json
+import os
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -45,12 +52,46 @@ class WebPasswordExpired(WebLoginError):
     pass
 
 
+class BrowserFailure(WebError):
+    """O navegador não abriu, travou ou não carregou a página → vale tentar em outro navegador.
+
+    kind: launch  = o navegador nem abriu (não instalado, bloqueado, corrompido)
+          network = abriu, mas a rede não chegou ao sistema (DNS, conexão recusada, sem VPN)
+          load    = abriu, mas a página não carregou (tempo esgotado, erro de certificado…)
+          crash   = fechou/travou no meio
+    """
+
+    def __init__(self, msg: str, kind: str = "load"):
+        super().__init__(msg)
+        self.kind = kind
+
+    @property
+    def network(self) -> bool:
+        return self.kind == "network"
+
+
+class AllBrowsersFailed(WebError):
+    def __init__(self, msg: str, category: str):
+        super().__init__(msg)
+        self.category = category
+
+
 _LOGIN_LOCKS: dict[str, threading.Lock] = {}
 _SEMAPHORES: dict[str, threading.BoundedSemaphore] = {}
 _BLOCKED: dict[str, str] = {}
 _LOCK = threading.Lock()
 
 CHANNELS = {"msedge": "msedge", "chrome": "chrome", "chromium": None}
+BROWSERS: dict[str, str] = {"msedge": "Microsoft Edge", "chrome": "Google Chrome",
+                            "chromium": "Chromium (embutido)", "firefox": "Firefox (embutido)"}
+FALLBACK_ORDER = ("msedge", "chrome", "chromium", "firefox")
+STICKY_S = 6 * 3600          # depois de um navegador falhar, usa o que funcionou por 6 h
+_NETWORK_ERRORS = ("ERR_NAME_NOT_RESOLVED", "ERR_INTERNET_DISCONNECTED", "ERR_CONNECTION_REFUSED",
+                   "ERR_ADDRESS_UNREACHABLE", "ERR_NETWORK_CHANGED", "ERR_CONNECTION_TIMED_OUT",
+                   "ERR_TIMED_OUT", "ERR_CONNECTION_RESET", "ERR_NETWORK_ACCESS_DENIED",
+                   "NS_ERROR_UNKNOWN_HOST", "NS_ERROR_CONNECTION_REFUSED", "NS_ERROR_NET_TIMEOUT",
+                   "NS_ERROR_OFFLINE", "NS_ERROR_NET_RESET")
+_PREFERRED: dict[str, tuple[str, float, str]] = {}   # perfil → (navegador que funcionou, quando, falhou)
 LOGIN_ERROR_SELECTORS = "[role=alert], .error, .alert-danger, .alert-error, .invalid-feedback, .msg-erro"
 AUTO_USER_SELECTOR = ("input:visible:not([type=password]):not([type=hidden]):not([type=checkbox])"
                       ":not([type=radio]):not([type=submit]):not([type=button]):not([type=search])")
@@ -113,6 +154,99 @@ def unblock(profile_id: str) -> None:
 
 def _hash(s: str) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
+
+
+# =========================================================================== navegadores
+
+def _pw_browsers_dir() -> str:
+    return os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "ms-playwright")
+
+
+def _expected_dirs(name: str) -> list[str]:
+    """Pastas que ESTA versão do Playwright usa (a revisão muda a cada versão — uma pasta antiga
+    não serve)."""
+    try:
+        import playwright
+        raw = (Path(playwright.__file__).parent / "driver" / "package" / "browsers.json").read_text(
+            encoding="utf-8")
+        rev = {b["name"]: b["revision"] for b in json.loads(raw)["browsers"]}
+        if name == "chromium":   # o modo invisível usa o "headless shell", baixado junto
+            return [f"chromium-{rev['chromium']}", f"chromium_headless_shell-{rev['chromium-headless-shell']}"]
+        return [f"{name}-{rev[name]}"]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def browser_installed(name: str) -> bool:
+    """Edge/Chrome: são os do PC. Chromium/Firefox embutidos: baixados à parte, na revisão certa."""
+    if name not in ("chromium", "firefox"):
+        return True
+    base = _pw_browsers_dir()
+    dirs = _expected_dirs(name)
+    if not dirs:
+        return bool(glob.glob(os.path.join(base, f"{name}-*")))
+    return all(os.path.exists(os.path.join(base, d, "INSTALLATION_COMPLETE")) for d in dirs)
+
+
+def browser_order(profile: MesProfile) -> list[str]:
+    """Ordem de tentativa: o que funcionou por último (se o preferido falhou há pouco), o preferido,
+    e depois os reservas instalados."""
+    first = profile.browser if profile.browser in BROWSERS else "msedge"
+    order = [first]
+    if getattr(profile, "browser_fallback", True):
+        order += [b for b in FALLBACK_ORDER if b != first and browser_installed(b)]
+    sticky = _PREFERRED.get(profile.id)
+    if sticky and time.time() - sticky[1] < STICKY_S and sticky[0] in order:
+        order.remove(sticky[0])
+        order.insert(0, sticky[0])
+    return order
+
+
+def remember_browser(profile: MesProfile, name: str, failed: str = "") -> None:
+    if name == profile.browser:
+        _PREFERRED.pop(profile.id, None)
+    elif failed or profile.id in _PREFERRED:
+        prev = _PREFERRED.get(profile.id)
+        _PREFERRED[profile.id] = (name, time.time(), failed or (prev[2] if prev else ""))
+
+
+def browser_in_use(profile: MesProfile) -> tuple[str, str]:
+    """(navegador em uso, navegador que falhou) — para o monitoramento."""
+    sticky = _PREFERRED.get(profile.id)
+    if sticky and time.time() - sticky[1] < STICKY_S:
+        return sticky[0], sticky[2]
+    return profile.browser, ""
+
+
+def all_failed(failures: list[tuple[str, Exception]]) -> WebError:
+    """Junta as falhas. Os que abriram e esbarraram na rede, sem nenhum que carregou mal → sistema
+    fora do ar / sem rede. (Navegador que nem abriu não conta: ele não chegou a tentar o sistema.)"""
+    if len(failures) == 1:
+        exc = failures[0][1]
+        return exc if isinstance(exc, WebError) else WebError(str(exc))
+    names = ", ".join(BROWSERS.get(b, b) for b, _ in failures)
+    detail = " | ".join(f"{BROWSERS.get(b, b)}: {str(e)[:140]}" for b, e in failures)
+    kinds = {getattr(e, "kind", "load") for _, e in failures}
+    if "network" in kinds and kinds <= {"network", "launch"}:
+        return AllBrowsersFailed(
+            f"O sistema não abriu em nenhum navegador ({names}): parece fora do ar, sem rede ou sem VPN — "
+            f"não é problema do navegador nem do robô. Detalhes: {detail}", "sistema_fora")
+    return AllBrowsersFailed(f"Nenhum navegador conseguiu executar ({names}). Detalhes: {detail}", "navegador")
+
+
+def install_browser(name: str) -> str:
+    """Baixa o Chromium/Firefox do Playwright (navegador reserva). Pode levar alguns minutos."""
+    from playwright._impl._driver import compute_driver_executable, get_driver_env
+    driver = compute_driver_executable()
+    cmd = [*driver] if isinstance(driver, (tuple, list)) else [str(driver)]
+    res = subprocess.run([*cmd, "install", name], env=get_driver_env(), capture_output=True, text=True,
+                         errors="replace", timeout=1800,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if res.returncode != 0:
+        raise WebError(f"Não consegui instalar o {BROWSERS.get(name, name)}: "
+                       f"{(res.stderr or res.stdout).strip()[-300:]}")
+    return f"{BROWSERS.get(name, name)} instalado."
 
 
 # =========================================================================== seletores
@@ -195,9 +329,12 @@ class WebSession:
     """Um navegador isolado para UM robô (use com `with`). Thread própria, Playwright próprio."""
 
     def __init__(self, profile: MesProfile, log: Log = _noop, stop: threading.Event | None = None,
-                 visible: bool = False, robot_name: str = "robo"):
+                 visible: bool = False, robot_name: str = "robo", browser: str | None = None,
+                 on_screenshot: Callable[[str], None] | None = None):
         self.profile, self.log, self.stop = profile, log, stop
         self.visible, self.robot_name = visible, robot_name
+        self.browser_name = browser or profile.browser or "msedge"
+        self.on_screenshot = on_screenshot
         self.pw = self.browser = self.context = self.page = None
         self._state_loaded_at = 0.0
         self.pages: list = []          # todas as abas abertas (a 1ª é a principal)
@@ -211,18 +348,25 @@ class WebSession:
         p = self.profile
         self.pw = sync_playwright().start()
         headless = p.headless and not self.visible
-        channel = CHANNELS.get(p.browser, "msedge")
-        args = ["--no-first-run", "--disable-extensions", "--disable-background-networking",
-                "--mute-audio", "--disable-features=Translate,msEdgeShopping,EdgeCollections"]
-        if getattr(p, "light_mode", True):
-            args.append("--blink-settings=imagesEnabled=false")   # não baixa imagens: mais leve e rápido
+        name = self.browser_name
+        light = getattr(p, "light_mode", True)
         try:
-            self.browser = self.pw.chromium.launch(headless=headless, args=args,
-                                                   **({"channel": channel} if channel else {}))
+            if name == "firefox":
+                prefs = {"permissions.default.image": 2} if light else {}
+                self.browser = self.pw.firefox.launch(headless=headless, firefox_user_prefs=prefs)
+            else:
+                channel = CHANNELS.get(name, "msedge")
+                args = ["--no-first-run", "--disable-extensions", "--disable-background-networking",
+                        "--mute-audio", "--disable-features=Translate,msEdgeShopping,EdgeCollections"]
+                if light:
+                    args.append("--blink-settings=imagesEnabled=false")   # sem imagens: mais leve
+                self.browser = self.pw.chromium.launch(headless=headless, args=args,
+                                                       **({"channel": channel} if channel else {}))
         except Exception as exc:  # noqa: BLE001
             self.pw.stop()
-            raise WebError(f"Não consegui abrir o navegador '{p.browser}'. Confira em Conexões → MES "
-                           f"(Edge e Chrome precisam estar instalados). Detalhe: {str(exc)[:200]}") from exc
+            first = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
+            raise BrowserFailure(f"Não consegui abrir o {BROWSERS.get(name, name)} ({first[:180]})",
+                                 "launch") from exc
         sp = state_path(p.id)
         kw = {"accept_downloads": True, "locale": "pt-BR", "viewport": {"width": 1440, "height": 900}}
         if sp.exists():
@@ -235,11 +379,23 @@ class WebSession:
             self._state_loaded_at = 0.0
             self.context = self.browser.new_context(**kw)
         self.context.set_default_timeout(max(5, int(p.timeout_s or 30)) * 1000)
+        # página inteira pode demorar mais que um elemento: carregar o sistema tem prazo maior
+        self.context.set_default_navigation_timeout(self.nav_timeout_s * 1000)
         self.context.on("page", self._on_page)     # também pega abas abertas pelo sistema
         self.page = self.context.new_page()
         self.log("info", f"Navegador {'visível' if not headless else 'em segundo plano'} aberto "
-                         f"({p.browser})")
+                         f"({BROWSERS.get(name, name)})")
         return self
+
+    @property
+    def nav_timeout_s(self) -> int:
+        return max(60, int(self.profile.timeout_s or 30) * 2)
+
+    def browser_alive(self) -> bool:
+        try:
+            return self.browser is not None and self.browser.is_connected()
+        except Exception:  # noqa: BLE001
+            return False
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None and exc_type is not StopRequested and self.page is not None:
@@ -248,6 +404,8 @@ class WebSession:
                 shot = logs_dir() / f"erro_{safe}_{datetime.now():%Y%m%d_%H%M%S}.png"
                 self.page.screenshot(path=str(shot), full_page=True, timeout=10000)
                 self.log("warn", f"Captura da tela no momento do erro: {shot}")
+                if self.on_screenshot is not None:
+                    self.on_screenshot(str(shot))
             except Exception:  # noqa: BLE001
                 pass
         for closer in (lambda: self.context.close(), lambda: self.browser.close(),
@@ -385,13 +543,23 @@ class WebSession:
 
     def _open(self, full: str) -> None:
         from playwright.sync_api import Error as PwError
+        from playwright.sync_api import TimeoutError as PwTimeout
+        nome = BROWSERS.get(self.browser_name, self.browser_name)
         try:
             resp = self.page.goto(full, wait_until="domcontentloaded")
+        except PwTimeout as exc:
+            raise BrowserFailure(f"A página {full} não carregou em {self.nav_timeout_s} s no {nome}.") from exc
         except PwError as exc:
             first = str(exc).splitlines()[0]
-            if "ERR_" in first or "NS_ERROR" in first:
-                raise WebError(f"Não consegui abrir {full}: o sistema está fora do ar, sem rede ou sem "
-                               f"VPN ({first.split(':')[-1].strip()}).") from exc
+            code = next((c for c in _NETWORK_ERRORS if c in first), "")
+            if code:
+                raise BrowserFailure(f"Não consegui abrir {full}: sistema fora do ar, sem rede ou sem VPN "
+                                     f"({code}, no {nome}).", "network") from exc
+            if "ERR_" in first or "NS_ERROR" in first or "SEC_ERROR" in first:
+                raise BrowserFailure(f"O {nome} não conseguiu abrir {full} "
+                                     f"({first.split(':')[-1].strip()[:120]}).") from exc
+            if not self.browser_alive():
+                raise BrowserFailure(f"O {nome} fechou ou travou ao abrir {full}.", "crash") from exc
             raise
         if resp is not None and resp.status >= 500:
             raise WebError(f"O sistema respondeu erro {resp.status} ao abrir {full} (problema no servidor).")
@@ -687,7 +855,7 @@ def _download(ws: WebSession, loc, label: str, stop: threading.Event | None, log
 # ---------------------------------------------------------------- execução dos passos
 
 def run_web_steps(ws: WebSession, steps: list[Step], date_format: str, log: Log,
-                  stop: threading.Event | None = None) -> tuple[list[Path], list[pd.DataFrame]]:
+                  stop: threading.Event | None = None, trace=None) -> tuple[list[Path], list[pd.DataFrame]]:
     from playwright.sync_api import Error as PwError
     from playwright.sync_api import TimeoutError as PwTimeout
     prof = ws.profile
@@ -695,6 +863,8 @@ def run_web_steps(ws: WebSession, steps: list[Step], date_format: str, log: Log,
     tables: list[pd.DataFrame] = []
     active = [s for s in steps if s.enabled]
     if not active or active[0].type != "goto":
+        if trace is not None:
+            trace.start("login")
         ws.goto(prof.base_url or "/")
     i, last_goto, relogins = 0, -1, 0
     while i < len(active):
@@ -702,6 +872,8 @@ def run_web_steps(ws: WebSession, steps: list[Step], date_format: str, log: Log,
         n = i + 1
         if stop is not None and stop.is_set():
             raise StopRequested()
+        if trace is not None:
+            trace.start(f"passo:{n}")
         ws.ensure_page()
         value = render(step.value, date_format)
         label = step.note or step.target or step.type
@@ -710,6 +882,8 @@ def run_web_steps(ws: WebSession, steps: list[Step], date_format: str, log: Log,
             if t == "goto":
                 if value.strip().lower().startswith(INTERNAL_URLS):
                     log("info", f"[{n}] Página interna do navegador ignorada: {value}")
+                    if trace is not None:
+                        trace.skip(f"passo:{n}", "Página interna do navegador — ignorada")
                 else:
                     log("info", f"[{n}] Abrir {value}")
                     ws.goto(value)
@@ -718,6 +892,8 @@ def run_web_steps(ws: WebSession, steps: list[Step], date_format: str, log: Log,
                 continue
             if _is_leftover_login_step(ws, step):
                 log("info", f"[{n}] Passo de login ignorado ({label}) — o login já foi feito pelo perfil.")
+                if trace is not None:
+                    trace.skip(f"passo:{n}", "Passo de login ignorado — o login é feito pelo perfil")
                 i += 1
                 continue
             if t == "wait":
@@ -785,6 +961,8 @@ def run_web_steps(ws: WebSession, steps: list[Step], date_format: str, log: Log,
                     ws.goto(prof.base_url or "/")
                     i = 0
                 continue
+            if not ws.browser_alive():
+                raise BrowserFailure(f"O navegador fechou ou travou no passo {n} ({label}).", "crash") from exc
             detail = (f"não encontrei o elemento em {prof.timeout_s}s" if isinstance(exc, PwTimeout)
                       else _first_line(exc))
             raise WebError(f"Passo {n} ({label}): {detail} → {step.target or value}{_where(ws.page)}") from exc
@@ -815,8 +993,21 @@ def extract_web(ws: WebSession, downloads: list[Path], tables: list[pd.DataFrame
 
 
 def test_login(profile: MesProfile, log: Log = _noop) -> str:
-    with WebSession(profile, log) as ws:
-        ws.goto(profile.base_url or profile.login_url)
-        if ws.on_login_page():
-            ws.ensure_login()
-        return f"OK — logado ({ws.page.title() or ws.page.url})"
+    """Testa o login com o navegador preferido e, se falhar, com os reservas (diz qual funcionou)."""
+    failures: list[tuple[str, Exception]] = []
+    for name in browser_order(profile):
+        try:
+            with WebSession(profile, log, browser=name) as ws:
+                ws.goto(profile.base_url or profile.login_url)
+                if ws.on_login_page():
+                    ws.ensure_login()
+                title = ws.page.title() or ws.page.url
+            remember_browser(profile, name, failures[0][0] if failures else "")
+            extra = ""
+            if failures:
+                extra = " · " + "; ".join(f"{BROWSERS.get(b, b)} falhou: {str(e)[:90]}" for b, e in failures)
+            return f"OK — logado no {BROWSERS.get(name, name)} ({title}){extra}"
+        except BrowserFailure as exc:
+            failures.append((name, exc))
+            log("warn", f"{BROWSERS.get(name, name)}: {exc}")
+    raise all_failed(failures)
