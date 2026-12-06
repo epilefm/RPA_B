@@ -721,15 +721,19 @@ class RobotEditor(QDialog):
 
         body = QHBoxLayout()
         body.setSpacing(12)
-        self.tbl = QTableWidget(0, 6)
+        self.tbl = QTableWidget(0, 7)
         self.tbl.setHorizontalHeaderLabels(["", "Tipo", "Elemento (ID no SAP)", "Propriedade", "Valor",
-                                            "Descrição"])
+                                            "Descrição", "Opcional"])
+        opt_head = self.tbl.horizontalHeaderItem(6)
+        if opt_head is not None:
+            opt_head.setToolTip("Passo opcional: se o elemento não aparecer em 3 s, o robô pula o passo em vez "
+                                "de falhar. Use para avisos/pop-ups que aparecem só às vezes.")
         hh = self.tbl.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hh.setStretchLastSection(False)
-        for col, width in ((0, 34), (1, 178), (3, 100), (4, 170), (5, 170)):
+        for col, width in ((0, 34), (1, 178), (3, 100), (4, 170), (5, 170), (6, 72)):
             self.tbl.setColumnWidth(col, width)
         hh.moveSection(4, 2)   # visual: Tipo | Valor | Elemento | Propriedade | Descrição
         self.tbl.verticalHeader().setDefaultSectionSize(34)
@@ -1365,6 +1369,11 @@ class RobotEditor(QDialog):
             if col == 2:
                 it.setToolTip(val)
             self.tbl.setItem(row, col, it)
+        opt = QTableWidgetItem()
+        opt.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        opt.setCheckState(Qt.CheckState.Checked if step.optional else Qt.CheckState.Unchecked)
+        opt.setToolTip("Se o elemento não aparecer em 3 s, pula este passo (ex.: aviso que vem só às vezes)")
+        self.tbl.setItem(row, 6, opt)
         if self._system() == "SAP" and step.type == "vkey" and step.value.isdigit() and not step.note:
             self.tbl.item(row, 5).setText(VKEYS.get(int(step.value), ""))
         self._apply_type_flags(row)
@@ -1426,7 +1435,8 @@ class RobotEditor(QDialog):
         t = combo.currentData() if isinstance(combo, QComboBox) else "set"
         txt = lambda c: (self.tbl.item(r, c).text() if self.tbl.item(r, c) else "").strip()  # noqa: E731
         return Step(type=t, target=txt(2), prop=txt(3), value=self.tbl.item(r, 4).text() if self.tbl.item(r, 4) else "",
-                    note=txt(5), enabled=self.tbl.item(r, 0).checkState() == Qt.CheckState.Checked)
+                    note=txt(5), enabled=self.tbl.item(r, 0).checkState() == Qt.CheckState.Checked,
+                    optional=self.tbl.item(r, 6) is not None and self.tbl.item(r, 6).checkState() == Qt.CheckState.Checked)
 
     def _show_hint(self, r: int) -> None:
         if r < 0 or r >= self.tbl.rowCount():

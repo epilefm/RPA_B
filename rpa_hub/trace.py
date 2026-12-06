@@ -69,7 +69,8 @@ def plan_for(robot: Robot, test: bool) -> list[tuple[str, str, str]]:
     else:
         items.append(("login", "login", "Login e sessão SAP"))
     for n, s in enumerate(active, start=1):
-        items.append((f"passo:{n}", "passo", f"Passo {n}: {step_title(s, robot.system)}"))
+        opt = " (opcional)" if s.optional else ""
+        items.append((f"passo:{n}", "passo", f"Passo {n}: {step_title(s, robot.system)}{opt}"))
     if robot.extract.method != "none":
         items.append(("extracao", "extracao", "Extrair os dados"))
         items.append(("tratamento", "tratamento", "Tratar dados e escolher colunas"))

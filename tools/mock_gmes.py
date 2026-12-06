@@ -8,6 +8,11 @@ Telas:
   /producao    filtros (data início/fim, linha, turno, só abertas) → tabela + "Exportar Excel" (.xlsx)
   /qualidade   filtros (data, defeito) → tabela + "Exportar CSV" (; e vírgula decimal, como muitos MES)
 Usuários: demo/demo123 · expira/expira123 (simula senha expirada)
+
+Aviso pós-login: depois de cada login, as telas mostram (com atraso, como um sistema real) uma janela
+"Comunicado GMES" com fundo escuro que bloqueia os cliques — até alguém fechar no X.
+  ?aviso_tardio=1 em qualquer tela  →  o aviso aparece 4 s depois (no meio do trabalho do robô)
+  python tools/mock_gmes.py --sem-aviso   →  desliga o aviso pós-login
 """
 from __future__ import annotations
 
@@ -25,6 +30,27 @@ from openpyxl import Workbook
 
 USERS = {"demo": "demo123", "expira": "expira123"}
 SESSIONS: dict[str, tuple[str, float]] = {}
+NOTICE_PENDING: set[str] = set()     # sessões que ainda vão ver o comunicado pós-login
+NOTICE_ON = "--sem-aviso" not in sys.argv
+NOTICE_HTML = """
+<div id='aviso-fundo' style='display:none;position:fixed;inset:0;background:#0008;z-index:1000'></div>
+<div id='aviso' class='modal' role='dialog' aria-labelledby='aviso-titulo' style='display:none;position:fixed;
+ top:14%;left:50%;transform:translateX(-50%);width:540px;z-index:1001;background:#fff;border-radius:8px;
+ box-shadow:0 10px 40px #0006'>
+  <div style='display:flex;align-items:center;padding:12px 16px;border-bottom:1px solid #ddd'>
+    <b id='aviso-titulo'>Comunicado GMES</b>
+    <button type='button' class='close' aria-label='Fechar' onclick='fecharAviso()'
+      style='margin-left:auto;background:none;color:#333;font-size:20px;padding:0 6px'>&times;</button>
+  </div>
+  <div style='padding:16px'>Atualização 4.2 instalada: nova tela de Expedição e melhorias na exportação.
+   <br>Manutenção programada no domingo, das 02:00 às 04:00.</div>
+</div>
+<script>
+ setTimeout(() => { document.getElementById('aviso-fundo').style.display = 'block';
+                    document.getElementById('aviso').style.display = 'block'; }, __DELAY__);
+ function fecharAviso() { document.getElementById('aviso').remove(); document.getElementById('aviso-fundo').remove();
+                          fetch('/aviso/ok'); }
+</script>"""
 SESSION_TTL = 30 * 60
 LINES = ["L1", "L2", "L3", "L4"]
 
@@ -247,7 +273,20 @@ class Handler(BaseHTTPRequestHandler):
                     return user
         return None
 
+    def _sid(self) -> str:
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "gmes_sid":
+                return v
+        return ""
+
     def _send(self, body: bytes, ctype="text/html; charset=utf-8", status=200, headers=None):
+        sid = self._sid()
+        late = "aviso_tardio=1" in self.path
+        if ctype.startswith("text/html") and (sid in NOTICE_PENDING or late) and b"</body>" in body:
+            # o comunicado aparece em toda tela até alguém fechar no X
+            notice = NOTICE_HTML.replace("__DELAY__", "4000" if late else "700")
+            body = body.replace(b"</body>", notice.encode("utf-8") + b"</body>")
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -278,6 +317,9 @@ class Handler(BaseHTTPRequestHandler):
             if self._user() is not None:   # já logado → vai para a home, como um sistema real
                 return self._redirect("/home")
             return self._send(self._login_page())
+        if url.path == "/aviso/ok":
+            NOTICE_PENDING.discard(self._sid())
+            return self._send(b"ok", "text/plain")
         if url.path == "/logout":
             return self._redirect("/login", {"Set-Cookie": "gmes_sid=; Max-Age=0"})
         user = self._user()
@@ -359,6 +401,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "<label>Nova senha <input type='password' id='nova'></label></div>"))
         sid = secrets.token_hex(16)
         SESSIONS[sid] = (user, time.time())
+        if NOTICE_ON:
+            NOTICE_PENDING.add(sid)
         self._redirect(nxt if nxt.startswith("/") else "/home",
                        {"Set-Cookie": f"gmes_sid={sid}; HttpOnly; Path=/"})
 

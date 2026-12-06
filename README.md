@@ -111,6 +111,15 @@ Windows). Não precisa de API.
 3. Troque datas fixas por variáveis (`{hoje}`, `{hoje-7}`…), escolha o destino
    (Excel/MySQL), o agendamento, e **Testar**.
 
+### Avisos e passos opcionais
+
+- **Conexões → MES → Fechar sozinho avisos/comunicados** (ligado por padrão). Se a detecção
+  automática não achar o X de algum aviso, informe o botão em *Botão que fecha o aviso*
+  (ex.: `#modalAviso .close`).
+- **Coluna "Opcional"** nos passos (MES e SAP): se o elemento não aparecer em 3 s, o robô **pula** o
+  passo em vez de falhar. Use para pop-ups que aparecem só às vezes. No SAP, por exemplo, uma janela
+  `wnd[1]` de informação que vem em alguns dias.
+
 ### Navegador reserva
 
 Às vezes o site deixa de abrir num navegador e continua abrindo em outro. Em **Conexões → MES**:
@@ -132,6 +141,8 @@ Windows). Não precisa de API.
 |---|---|
 | Tela "carregando…" / spinner | Espera sumir antes de clicar ou ler |
 | Caixa "Deseja exportar?" (confirm/alert) | Confirma e registra no log (o padrão do navegador seria cancelar) |
+| **Aviso/comunicado que abre sozinho** (ex.: janela de atualizações depois do login) | Fecha pelo X, Fechar ou OK (ou Esc) e registra no log e na execução. Só fecha o que aparece ao entrar, ao abrir uma página ou na frente de um clique. Janela que o próprio robô abre num passo não é tocada |
+| Você gravou o clique no X do aviso, mas desta vez ele não veio | O passo é pulado em vez de falhar |
 | Exportar abre uma aba nova | Captura o download de qualquer aba e continua na aba nova, se ela tiver conteúdo |
 | Lista que não é `<select>` (Kendo, Select2…) | Abre a lista e clica na opção pelo texto |
 | Opções que carregam depois | Espera a opção aparecer. Se não existir, mostra as opções disponíveis |

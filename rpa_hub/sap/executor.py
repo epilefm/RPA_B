@@ -170,6 +170,12 @@ def run_steps(session, steps: list[Step], date_format: str, log: Log,
         if t == "wait":
             _sleep(float(value or 1), stop)
             continue
+        if step.optional and step.target and t in ("set", "press", "select", "call", "vkey")                 and find(session, step.target, timeout=3) is None:
+            # ex.: pop-up (wnd[1]) que o SAP mostra só às vezes — não veio, então não há o que fazer
+            log("info", f"[{n}] Elemento não apareceu — passo opcional pulado ({step.target}).")
+            if trace is not None:
+                trace.skip(f"passo:{n}", "Elemento não apareceu — passo opcional pulado")
+            continue
         if t not in ("transaction", "variant", "set", "press", "vkey", "select", "call"):
             log("warn", f"[{n}] Tipo de passo desconhecido: {t}")
             if trace is not None:

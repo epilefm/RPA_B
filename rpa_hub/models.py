@@ -68,6 +68,7 @@ class Step:
     prop: str = "text"    # propriedade (set) ou método (call)
     note: str = ""
     enabled: bool = True
+    optional: bool = False  # elemento não apareceu em poucos segundos → pula o passo (aviso que vem às vezes)
 
     @staticmethod
     def from_dict(d: dict) -> "Step":
@@ -333,6 +334,8 @@ class MesProfile:
     decimal_sep: str = ","
     timeout_s: int = 30           # espera máxima por elemento/página
     light_mode: bool = True       # não carrega imagens (mais rápido, menos memória)
+    auto_close_popups: bool = True  # fecha sozinho avisos/comunicados que o sistema mostra (ex.: após login)
+    popup_close_selector: str = ""  # opcional: botão que fecha o aviso, se a detecção automática não achar
 
     @staticmethod
     def from_dict(d: dict) -> "MesProfile":

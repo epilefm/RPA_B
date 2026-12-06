@@ -401,6 +401,7 @@ class RobotJob(QRunnable):
                 with web.WebSession(profile, self.log, self.stop, visible=self.test, robot_name=r.name,
                                     browser=name, on_screenshot=self._set_screenshot) as ws:
                     self.browser_used = name
+                    ws.trace = tr
                     if deeper:
                         tr.reset_from("navegador")
                         self.screenshot = ""

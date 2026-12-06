@@ -7,6 +7,10 @@ Como roda vários robôs ao mesmo tempo sem um atrapalhar o outro:
     para não logarem todos juntos) e os demais reaproveitam.
   * Downloads (Excel/CSV) são capturados direto, sem janela "Salvar como".
   * Em erro, uma captura da tela é salva em logs/ para mostrar onde travou.
+  * Avisos/comunicados que o sistema mostra sozinho (ex.: janela de "atualizações" logo após o
+    login) são fechados automaticamente pelo X / Fechar / OK (ou Esc) — só os que aparecem ao entrar
+    ou ao abrir uma página, ou que ficam NA FRENTE de um clique; janelas que o próprio robô abre num
+    passo não são tocadas.
   * Navegador reserva: se o preferido (ex.: Edge) não abrir, travar ou não carregar o sistema, o
     robô tenta sozinho no próximo (Chrome → Chromium embutido → Firefox embutido) e lembra por
     algumas horas qual funcionou. Se NENHUM abrir o sistema, o problema é o sistema/rede, não o
@@ -116,6 +120,47 @@ _BUSY_JS = """(sels) => sels.some(s => {
     return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity || '1') > 0.05
            && r.width > 4 && r.height > 4; });
 })"""
+
+
+# avisos/comunicados que o sistema abre sozinho (modais dos frameworks mais comuns)
+POPUP_SELECTORS = ", ".join([
+    "[role=dialog]", "[role=alertdialog]", "dialog[open]", ".modal.show", ".modal.in",
+    ".modal[style*='display: block']", ".modal-dialog", ".ui-dialog", ".k-window", ".swal2-popup",
+    ".el-message-box", ".el-dialog", ".ant-modal", ".MuiDialog-paper", ".v-dialog--active", ".x-window",
+    ".z-window-modal", ".z-window-highlighted", ".bootbox", ".dx-popup-wrapper .dx-overlay-content",
+    ".fancybox-container", ".featherlight", ".popup", ".modal", "#popup", "#modal", ".aviso", ".comunicado",
+])
+POPUP_CLOSE_SELECTORS = ", ".join([
+    "[aria-label*='close' i]", "[aria-label*='fechar' i]", "[title*='fechar' i]", "[title*='close' i]",
+    "[data-dismiss='modal']", "[data-bs-dismiss='modal']", ".close", ".btn-close", ".modal-close",
+    ".k-window-action", ".k-window-titlebar-action", ".ui-dialog-titlebar-close", ".swal2-close",
+    ".swal2-confirm", ".el-dialog__headerbtn", ".el-message-box__headerbtn", ".ant-modal-close",
+    ".x-tool-close", ".z-window-close", ".fancybox-close-small", ".featherlight-close",
+])
+_CLOSE_TEXT = re.compile(r"^\s*(×|✕|✖|x|fechar|ok|entendi|ciente|estou ciente|close|continuar|"
+                         r"li e concordo|confirmar leitura|não mostrar novamente|nao mostrar novamente)\s*$", re.I)
+# passo gravado que fecha um aviso (ex.: clique no X) — se o aviso não vier desta vez, o passo é pulado
+_CLOSE_STEP = re.compile(r"fechar|close|dismiss|×|✕|✖|ciente|entendi", re.I)
+_POPUP_JS = r"""(sel) => {
+  const out = [];
+  document.querySelectorAll('[data-rpa-popup]').forEach(e => e.removeAttribute('data-rpa-popup'));
+  let n = 0;
+  for (const el of document.querySelectorAll(sel)) {
+    if (el.hasAttribute('data-rpa-popup-skip')) continue;
+    const r = el.getBoundingClientRect(); const st = getComputedStyle(el);
+    if (r.width < 120 || r.height < 50 || st.visibility === 'hidden' || st.display === 'none'
+        || parseFloat(st.opacity || '1') < 0.1) continue;
+    // só conta se estiver NA FRENTE: o elemento no centro (topo) da caixa pertence a ela
+    const x = Math.min(Math.max(r.left + r.width / 2, 1), innerWidth - 2);
+    const y = Math.min(Math.max(r.top + Math.min(r.height / 2, 40), 1), innerHeight - 2);
+    const top = document.elementFromPoint(x, y);
+    if (!top || !(el === top || el.contains(top))) continue;
+    if (out.some(o => o.el.contains(el))) continue;   // caixa dentro de outra já listada
+    el.setAttribute('data-rpa-popup', String(n));
+    out.push({el, n: n++, text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 160)});
+  }
+  return out.map(o => ({n: o.n, text: o.text}));
+}"""
 
 
 def _noop(_l: str, _m: str) -> None:
@@ -341,6 +386,8 @@ class WebSession:
         self.downloads: list = []      # downloads recebidos de QUALQUER aba
         self.saved_files: list[Path] = []
         self._busy_disabled = False
+        self.trace = None              # rastro da execução (o runner preenche) — avisos fechados viram evento
+        self.popups_closed: list[str] = []
 
     # ---------------------------------------------------------------- ciclo de vida
     def __enter__(self) -> "WebSession":
@@ -485,6 +532,7 @@ class WebSession:
         limit = min(90, max(10, int(self.profile.timeout_s or 30) * 2))
         start = time.time()
         warned = False
+        tried_popup = False
         while time.time() - start < limit:
             try:
                 busy = self.page.evaluate(_BUSY_JS, BUSY_SELECTORS)
@@ -496,6 +544,11 @@ class WebSession:
                 continue
             if not busy:
                 return
+            # overlay de um aviso (ex.: .ui-widget-overlay) parece "carregando" — fecha o aviso e reavalia
+            if not tried_popup and time.time() - start > 1:
+                tried_popup = True
+                if self.dismiss_popups():
+                    continue
             if not warned and time.time() - start > 3:
                 self.log("info", "Aguardando a tela terminar de carregar…")
                 warned = True
@@ -574,6 +627,92 @@ class WebSession:
             if self.on_login_page():
                 raise WebLoginError("Continua caindo na tela de login após entrar. Confira usuário/senha "
                                     "e o campo 'elemento que só existe logado' no perfil MES.")
+        self.dismiss_popups()
+
+    # ---------------------------------------------------------------- avisos do sistema
+    def dismiss_popups(self, wait_s: float = 0.0) -> list[str]:
+        """Fecha avisos/comunicados que estão NA FRENTE da tela. wait_s: espera um aviso aparecer
+        (ex.: logo após o login). Devolve os textos dos avisos fechados."""
+        p = self.profile
+        if not getattr(p, "auto_close_popups", True) or self.page is None:
+            return []
+        closed: list[str] = []
+        deadline = time.time() + wait_s
+        for _ in range(5):   # às vezes vêm vários avisos, um depois do outro
+            found = self._front_popups()
+            if not found and not closed and time.time() < deadline:
+                self.pump(400)
+                continue
+            if not found:
+                break
+            item = found[0]
+            box = self.page.locator(f"[data-rpa-popup='{item['n']}']")
+            if self._close_popup(box):
+                text = item["text"] or "(sem texto)"
+                closed.append(text)
+                msg = f"Aviso do sistema fechado automaticamente: “{text[:140]}”"
+                self.log("info", msg)
+                if self.trace is not None:
+                    self.trace.event("aviso", msg)
+                self.pump(300)
+            else:
+                try:   # não fechou: não insiste nesse (evita laço) e avisa
+                    box.evaluate("e => e.setAttribute('data-rpa-popup-skip', '1')")
+                except Exception:  # noqa: BLE001
+                    pass
+                self.log("warn", f"Um aviso na tela não fechou sozinho: “{item['text'][:120]}”. Se ele "
+                                 "atrapalhar, grave o clique no X como passo (marque 'Opcional') ou informe o "
+                                 "botão em Conexões → MES → 'Botão que fecha o aviso'.")
+        self.popups_closed += closed
+        return closed
+
+    def _front_popups(self) -> list[dict]:
+        try:
+            return self.page.evaluate(_POPUP_JS, POPUP_SELECTORS) or []
+        except Exception:  # noqa: BLE001 - página trocando
+            return []
+
+    def _close_popup(self, box) -> bool:
+        p = self.profile
+        candidates = []
+        if p.popup_close_selector.strip():
+            try:
+                candidates.append(resolve(self.page, p.popup_close_selector.strip()))
+            except Exception:  # noqa: BLE001
+                pass
+        candidates += [box.locator(POPUP_CLOSE_SELECTORS),
+                       box.get_by_role("button", name=_CLOSE_TEXT),
+                       box.locator("a, span, i, div, button").filter(has_text=re.compile(r"^\s*[×✕✖]\s*$"))]
+        for cand in candidates:
+            try:
+                n = min(cand.count(), 6)
+            except Exception:  # noqa: BLE001
+                continue
+            for k in range(n):
+                btn = cand.nth(k)
+                try:
+                    if not btn.is_visible():
+                        continue
+                    btn.click(timeout=3000)
+                except Exception:  # noqa: BLE001
+                    continue
+                if self._gone(box):
+                    return True
+        try:   # último recurso: Esc (fecha a maioria dos modais)
+            self.page.keyboard.press("Escape")
+        except Exception:  # noqa: BLE001
+            pass
+        return self._gone(box)
+
+    def _gone(self, box, timeout_ms: int = 2500) -> bool:
+        try:
+            box.wait_for(state="hidden", timeout=timeout_ms)
+            return True
+        except Exception:  # noqa: BLE001
+            try:
+                return box.count() == 0
+            except Exception:  # noqa: BLE001
+                return False
 
     def ensure_login(self) -> None:
         """Faz login (uma thread por vez). Se outro robô acabou de logar, só reaproveita os cookies."""
@@ -630,9 +769,11 @@ class WebSession:
             self._settle(1500)
             page = self.page
             if not self.on_login_page():   # saiu da tela de login → sucesso (checado ANTES de "expirada")
-                if p.logged_selector:
-                    resolve(page, p.logged_selector).wait_for(state="visible")
                 _BLOCKED.pop(p.id, None)
+                # muitos sistemas mostram um aviso/comunicado logo depois de entrar
+                self.dismiss_popups(wait_s=3)
+                if p.logged_selector:
+                    resolve(self.page, p.logged_selector).wait_for(state="visible")
                 self.log("success", "Login concluído — sessão salva para os próximos robôs.")
                 return
             body = ""
@@ -740,7 +881,9 @@ def _click(ws: WebSession, loc, double: bool = False) -> None:
     except PwError as exc:
         msg = str(exc)
         if "intercepts pointer events" in msg or "not stable" in msg:
-            ws.wait_busy()     # algo cobria o botão (tela carregando) → espera e tenta 1x de novo
+            # algo cobria o botão: aviso do sistema (fecha) ou tela carregando (espera) → tenta 1x de novo
+            if not ws.dismiss_popups():
+                ws.wait_busy()
             act()
         else:
             raise
@@ -866,7 +1009,7 @@ def run_web_steps(ws: WebSession, steps: list[Step], date_format: str, log: Log,
         if trace is not None:
             trace.start("login")
         ws.goto(prof.base_url or "/")
-    i, last_goto, relogins = 0, -1, 0
+    i, last_goto, relogins, popup_retry = 0, -1, 0, -1
     while i < len(active):
         step = active[i]
         n = i + 1
@@ -912,6 +1055,19 @@ def run_web_steps(ws: WebSession, steps: list[Step], date_format: str, log: Log,
                 continue
             ws.wait_busy()   # nunca clica com a tela ainda "carregando…"
             loc = _Tolerant(resolve(ws.page, step.target), log, label) if step.target else None
+            if loc is not None and (step.optional or (t == "click" and _CLOSE_STEP.search(
+                    f"{step.target} {step.note}"))):
+                # passo que só vale às vezes (ex.: X de um aviso): se o elemento não aparecer, pula
+                try:
+                    loc.first.wait_for(state="visible", timeout=3000)
+                except PwError:
+                    why = ("Aviso não apareceu desta vez (ou já foi fechado automaticamente) — passo pulado"
+                           if not step.optional else "Elemento não apareceu — passo opcional pulado")
+                    log("info", f"[{n}] {why}.")
+                    if trace is not None:
+                        trace.skip(f"passo:{n}", why)
+                    i += 1
+                    continue
             tabs_before = len(ws.pages)
             if t == "click":
                 log("info", f"[{n}] Clicar {label}")
@@ -963,8 +1119,15 @@ def run_web_steps(ws: WebSession, steps: list[Step], date_format: str, log: Log,
                 continue
             if not ws.browser_alive():
                 raise BrowserFailure(f"O navegador fechou ou travou no passo {n} ({label}).", "crash") from exc
+            if "intercepts pointer events" in str(exc) and popup_retry != i:
+                popup_retry = i   # um aviso apareceu no meio: fecha e repete o passo (1x)
+                if ws.dismiss_popups():
+                    continue
             detail = (f"não encontrei o elemento em {prof.timeout_s}s" if isinstance(exc, PwTimeout)
                       else _first_line(exc))
+            if "intercepts pointer events" in str(exc):
+                detail = ("uma janela/aviso do sistema está na frente do elemento e não fechou sozinho — "
+                          "grave o clique no X como passo 'Opcional' ou informe o botão em Conexões → MES")
             raise WebError(f"Passo {n} ({label}): {detail} → {step.target or value}{_where(ws.page)}") from exc
     return downloads, tables
 

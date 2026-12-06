@@ -275,6 +275,16 @@ class MesProfileDialog(QDialog):
                                "Desmarque se algum botão for só uma imagem e o robô não achar.")
         self.light.setChecked(getattr(p, "light_mode", True))
         beh.lay.addWidget(self.light)
+        self.popups = QCheckBox("Fechar sozinho avisos/comunicados que o sistema mostra (ex.: janela de "
+                                "atualizações depois do login) — pelo X, Fechar ou OK")
+        self.popups.setChecked(getattr(p, "auto_close_popups", True))
+        beh.lay.addWidget(self.popups)
+        fp = QFormLayout()
+        self.popup_sel = QLineEdit(getattr(p, "popup_close_selector", ""))
+        self.popup_sel.setPlaceholderText("opcional — só se a detecção automática não achar o X "
+                                          "(ex.: #modalAviso .close  ou  text=Fechar)")
+        fp.addRow("Botão que fecha o aviso", self.popup_sel)
+        beh.lay.addLayout(fp)
         lay.addWidget(beh)
 
         adv = Card()
@@ -338,6 +348,8 @@ class MesProfileDialog(QDialog):
         p.user = self.user.text().strip()
         p.browser = self.browser.currentData()
         p.browser_fallback = self.fallback.isChecked()
+        p.auto_close_popups = self.popups.isChecked()
+        p.popup_close_selector = self.popup_sel.text().strip()
         p.max_parallel = self.parallel.value()
         p.timeout_s = self.timeout.value()
         p.date_format = self.date_fmt.currentText()
