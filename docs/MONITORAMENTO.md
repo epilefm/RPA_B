@@ -110,7 +110,7 @@ JSON com a lista das etapas, em ordem:
 - `destinos`: o resultado de cada destino:
   ```json
   [{"tipo": "excel", "status": "ok", "arquivo": "C:\\...\\estoque.xlsx", "linhas": 1240},
-   {"tipo": "mysql", "status": "ok", "banco": "mgsp", "tabela": "sap_estoque", "modo": "upsert",
+   {"tipo": "mysql", "status": "ok", "banco": "intranet", "tabela": "sap_estoque", "modo": "upsert",
     "linhas": 1240, "novas": 85, "alteradas": 12, "removidas": 0, "conferido": 1240}]
   ```
   `conferido` = linhas desta coleta contadas no banco **depois** de gravar. Se não bater com
